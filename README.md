@@ -22,6 +22,10 @@
 
 Run the scanner offline before giving a document or skill package to an AI agent. It searches English and Russian text for instruction overrides, encoded payloads and signs of executable launches. It also traces skill references to scripts, hooks and configuration files.
 
+**AMQIC cybersecurity toolkit**
+
+Explore our free, open-source [AMQIC Base Cybersecurity for Development](https://github.com/MrMarshalRF/amqic_base_cybersec_for_development) repository for security controls, runnable examples, infrastructure templates and AI skills you can adapt to your own applications.
+
 [Quick start](#quick-start) · [Rust SDK](#rust-sdk) · [Supported formats](#supported-formats) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Support](SUPPORT.md)
 
 ## See a hidden command after signing
