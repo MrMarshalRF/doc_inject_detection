@@ -130,6 +130,9 @@ fn record_status(report: &mut Report, source: &str, signers: &[Signer]) {
         report.limitations.insert("signature_verification_unavailable");
     }
     for signer in signers {
+        for &warning in &signer.profile_warnings {
+            report.flag(source, warning);
+        }
         match signer.signature_status {
             "valid" => {}
             "invalid" | "invalid_signed_attributes" | "invalid_certificate" | "invalid_xml_signature" => {
@@ -506,5 +509,76 @@ mod tests {
         assert_eq!(signer.signature_status, "invalid");
         let missing = STANDARD.decode(include_str!("../tests/fixtures/nocert.cms.b64").trim()).unwrap();
         assert_eq!(verify_sample(missing, b"fixture-content").1.signature_status, "certificate_missing");
+    }
+
+    #[test]
+    fn ed25519_detached_cms_requires_sha512_and_absent_parameters() {
+        use cms::cert::CertificateChoices;
+        use der::asn1::{Any, BitString, ObjectIdentifier};
+        use ring::{rand::SystemRandom, signature::{Ed25519KeyPair, KeyPair}};
+
+        // Only the test public key is used. The certificate wrapper is a
+        // fixture, not a trusted identity or a certificate-chain test.
+        let key = Ed25519KeyPair::from_pkcs8(
+            Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref(),
+        ).unwrap();
+        let bytes = STANDARD.decode(include_str!("../tests/fixtures/sample.cms.b64").trim()).unwrap();
+        let mut envelope = ContentInfo::from_der(&bytes).unwrap();
+        let mut signed: SignedData = envelope.content.decode_as().unwrap();
+        let mut certs = signed.certificates.take().unwrap();
+        let mut cert = certs.0.into_vec().pop().unwrap();
+        let CertificateChoices::Certificate(ref mut certificate) = cert else {panic!("test certificate")};
+        let spki = &mut certificate.tbs_certificate.subject_public_key_info;
+        spki.algorithm.oid = ObjectIdentifier::new_unwrap("1.3.101.112");
+        spki.algorithm.parameters = None;
+        spki.subject_public_key = BitString::from_bytes(key.public_key().as_ref()).unwrap();
+        certs.0 = [cert].try_into().unwrap();
+        signed.certificates = Some(certs);
+
+        let mut info = signed.signer_infos.0.into_vec().pop().unwrap();
+        info.signature_algorithm.oid = ObjectIdentifier::new_unwrap("1.3.101.112");
+        info.signature_algorithm.parameters = None;
+        info.digest_alg.oid = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
+        info.digest_alg.parameters = None;
+        signed.digest_algorithms = [info.digest_alg.clone()].try_into().unwrap();
+        let mut attrs = info.signed_attrs.take().unwrap().into_vec();
+        let message = b"fixture-content";
+        let digest = OctetString::new(Sha512::digest(message).to_vec()).unwrap();
+        let attr = attrs.iter_mut().find(|a| a.oid.to_string() == "1.2.840.113549.1.9.4").unwrap();
+        attr.values = [Any::encode_from(&digest).unwrap()].try_into().unwrap();
+        info.signed_attrs = Some(attrs.try_into().unwrap());
+        let signed_bytes = info.signed_attrs.as_ref().unwrap().to_der().unwrap();
+        info.signature = OctetString::new(key.sign(&signed_bytes).as_ref()).unwrap();
+        signed.signer_infos.0 = [info.clone()].try_into().unwrap();
+        envelope.content = Any::encode_from(&signed).unwrap();
+        let cms = envelope.to_der().unwrap();
+        let (matched, signer) = verify_sample(cms.clone(), message);
+        assert_eq!(matched, Some(true));
+        assert_eq!(signer.signature_status, "valid");
+        assert_eq!(signer.algorithm, "ed25519");
+        assert!(signer.profile_warnings.is_empty());
+        assert_eq!(verify_sample(cms, b"modified").0, Some(false));
+        let mut legacy = info.clone();
+        legacy.digest_alg.parameters = Some(Any::null());
+        let result = super::super::signature::verify_cms(&signed, &legacy);
+        assert_eq!(result.signature_status, "valid");
+        assert_eq!(result.profile_warnings, ["ed25519_sha512_parameters_present"]);
+        let mut invalid_cert = signed.clone();
+        let mut certs = invalid_cert.certificates.take().unwrap();
+        let mut cert = certs.0.into_vec().pop().unwrap();
+        let CertificateChoices::Certificate(ref mut certificate) = cert else {panic!("test certificate")};
+        certificate.tbs_certificate.subject_public_key_info.algorithm.parameters = Some(Any::null());
+        certs.0 = [cert].try_into().unwrap();
+        invalid_cert.certificates = Some(certs);
+        assert_eq!(super::super::signature::verify_cms(&invalid_cert, &info).signature_status, "unsupported_algorithm");
+        let mut invalid = info.signature.as_bytes().to_vec();
+        invalid[0] ^= 1;
+        info.signature = OctetString::new(invalid).unwrap();
+        assert_eq!(super::super::signature::verify_cms(&signed, &info).signature_status, "invalid");
+        info.signature_algorithm.parameters = Some(Any::null());
+        assert_eq!(super::super::signature::verify_cms(&signed, &info).signature_status, "unsupported_algorithm");
+        info.signature_algorithm.parameters = None;
+        info.digest_alg.oid = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+        assert_eq!(super::super::signature::verify_cms(&signed, &info).signature_status, "unsupported_algorithm");
     }
 }
