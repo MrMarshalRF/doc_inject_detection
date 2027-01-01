@@ -2,9 +2,15 @@
 //! Offline inspection. Treat all returned strings as untrusted data.
 use serde::Serialize;
 use sha2::{Sha256, Digest};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD}, Engine};
 use std::io::{Read, Cursor};
 use std::collections::BTreeSet;
+mod legacy;
+mod binary;
+mod pdf;
+mod layout;
+mod media;
+mod rich_text;
 
 pub const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
@@ -17,6 +23,21 @@ pub struct Finding {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Part {
+    pub source: String,
+    pub size: usize,
+    pub sha256: String,
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TextSpan {
+    pub source: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Report {
     pub format: &'static str,
     pub sha256: String,
@@ -26,6 +47,14 @@ pub struct Report {
     pub decoded: Vec<(String,String)>,
     pub findings: Vec<Finding>,
     pub limitations: BTreeSet<&'static str>,
+    pub parts: Vec<Part>,
+    pub spans: Vec<TextSpan>,
+    #[serde(skip)]
+    remaining: usize,
+    #[serde(skip)]
+    nesting: u8,
+    #[serde(skip)]
+    prefix: String,
 }
 
 impl Report {
@@ -33,7 +62,7 @@ impl Report {
         if self.findings.len() >= 1024 {
             self.limitations.insert("finding_limit");
         } else {
-            self.findings.push(Finding {source: source.into(), rule});
+            self.findings.push(Finding {source: format!("{}{source}", self.prefix), rule});
         }
     }
 
@@ -87,13 +116,29 @@ impl Report {
         }) {
             self.flag(source, "terminal_command");
         }
-        for token in text.split(|c: char| !c.is_ascii_alphanumeric() && !"+/=".contains(c)) {
-            if token.len() < 12 || token.len() % 4 != 0 { continue; }
+        for token in text.split(|c: char| !c.is_ascii_alphanumeric() && !"+/=_-".contains(c)) {
+            if token.len() < 12 || token.len() % 4 == 1 { continue; }
             if token.len() > 65536 || self.decoded.len() >= 128 || depth >= 2 {
                 self.limitations.insert("base64_limit");
                 continue;
             }
-            let Ok(bytes) = STANDARD.decode(token) else {continue};
+            let engine = match (token.contains(['-', '_']), token.ends_with('=')) {
+                (true, true) => &URL_SAFE,
+                (true, false) => &URL_SAFE_NO_PAD,
+                (false, true) => &STANDARD,
+                (false, false) => &STANDARD_NO_PAD,
+            };
+            let Ok(bytes) = engine.decode(token) else {continue};
+            if matches!(binary::kind(&bytes), "pe_candidate" | "elf" | "ole" | "pdf" | "zip" | "gzip") {
+                self.flag(source, "base64_binary");
+                self.limitations.insert("base64_binary_partial");
+                for run in bytes.split(|b| !b.is_ascii_graphic() && *b != b' ').filter(|v| v.len() >= 6).take(32) {
+                    if let Ok(value) = std::str::from_utf8(run) {
+                        self.inspect(source, value, 2);
+                    }
+                }
+                continue;
+            }
             let Ok(value) = String::from_utf8(bytes) else {
                 if token.ends_with('=') || token.len() >= 32 || token.contains(['+', '/']) {
                     self.flag(source, "base64_binary");
@@ -102,13 +147,17 @@ impl Report {
             };
             if value.chars().any(|c| c.is_control() && !c.is_whitespace()) {continue;}
             self.flag(source, "base64_text");
+            self.decoded.push((format!("{}{source}", self.prefix), value.clone()));
             self.inspect(source, &value, depth + 1);
-            self.decoded.push((source.into(), value));
         }
     }
 
     fn add(&mut self, source: &str, value: &str, metadata: bool) {
         if value.is_empty() {return;}
+        if self.spans.len() >= 16384 {
+            self.limitations.insert("span_limit");
+            return;
+        }
         if metadata && self.metadata.len() >= 1024 {
             self.limitations.insert("metadata_limit");
             return;
@@ -118,9 +167,26 @@ impl Report {
             return;
         }
         self.inspect(source, value, 0);
+        let start = self.text.len();
         self.text.push_str(value);
+        let source = format!("{}{source}", self.prefix);
+        self.spans.push(TextSpan { source: source.clone(), start, end: self.text.len() });
         self.text.push('\n');
-        if metadata { self.metadata.push((source.into(),value.into())); }
+        if metadata { self.metadata.push((source,value.into())); }
+    }
+
+    fn charge(&mut self, size: usize) -> Result<(), &'static str> {
+        self.remaining = self.remaining.checked_sub(size).ok_or("expansion_limit")?;
+        Ok(())
+    }
+
+    fn part(&mut self, source: &str, data: &[u8], kind: &'static str) -> Result<(), &'static str> {
+        if self.parts.len() >= 2048 {return Err("part_limit");}
+        self.parts.push(Part {
+            source: format!("{}{source}", self.prefix), size: data.len(),
+            sha256: format!("{:x}", Sha256::digest(data)), kind,
+        });
+        Ok(())
     }
 }
 
@@ -143,6 +209,7 @@ fn scan_input(bytes: &[u8], trusted_sha256: Option<&str>, skill: bool) -> Result
     let mut report = Report {
         format: "unknown", baseline_match: trusted_sha256.map(|s| s.eq_ignore_ascii_case(&sha256)),
         sha256, text: String::new(), metadata: vec![], decoded: vec![], findings: vec![], limitations: BTreeSet::new(),
+        parts: vec![], spans: vec![], remaining: MAX_EXPANDED, nesting: 0, prefix: String::new(),
     };
     if report.baseline_match == Some(false) { report.flag("file", "baseline_mismatch"); }
     if skill {
@@ -155,9 +222,22 @@ fn scan_input(bytes: &[u8], trusted_sha256: Option<&str>, skill: bool) -> Result
             report.add("SKILL.md", text, false);
             report.limitations.insert("standalone_skill_only");
         }
+    } else if matches!(binary::kind(bytes), "png" | "jpeg") {
+        report.format = binary::kind(bytes);
+        media::read(&mut report, "file", bytes)?;
+    } else if bytes.starts_with(b"{\\rtf") {
+        report.format = "rtf";
+        rich_text::read(&mut report, bytes)?;
+    } else if bytes.starts_with(&[0xfe, 0xff]) || bytes.starts_with(&[0xff, 0xfe]) {
+        let (text, _, invalid) = encoding_rs::Encoding::for_bom(bytes).ok_or("text_encoding")?.0.decode(bytes);
+        if invalid || text.contains('\0') {return Err("text_encoding");}
+        report.format = "utf16";
+        report.add("file", &text, false);
+    } else if bytes.starts_with(legacy::MAGIC) {
+        legacy::read(&mut report, bytes)?;
     } else if bytes.starts_with(b"%PDF-") {
         report.format = "pdf";
-        pdf(&mut report, bytes)?;
+        pdf::read(&mut report, bytes)?;
     } else if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
         archive(&mut report, bytes)?;
     } else {
@@ -180,7 +260,7 @@ fn entry_count(bytes: &[u8]) -> Result<usize, &'static str> {
     let (offset, record) = records.next().ok_or("invalid_zip_end")?;
     let count = u16::from_le_bytes([record[10], record[11]]);
     if records.next().is_some() || record[4..8] != [0; 4] || record[8..10] != record[10..12]
-        || count == u16::MAX || tail[..offset].ends_with(b"PK\x06\x07")
+        || count == u16::MAX || record[12..16] == [255;4] || record[16..20] == [255;4]
         || (offset >= 20 && tail[offset-20..].starts_with(b"PK\x06\x07")) {
         return Err("unsupported_zip_layout");
     }
@@ -194,7 +274,7 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
     if zip.len() != count {return Err("ambiguous_entry");}
     let mut names = BTreeSet::new();
     let mut skill_found = false;
-    let mut remaining = MAX_EXPANDED;
+    let mut layout = layout::Package::default();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).map_err(|_| "unreadable_entry")?;
         let name = entry.name().to_owned();
@@ -205,11 +285,12 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
         }
         if entry.is_symlink() {return Err("symlink_entry");}
         if entry.is_dir() {continue;}
-        if entry.size() > remaining as u64 {return Err("expansion_limit");}
+        if entry.size() > report.remaining as u64 {return Err("expansion_limit");}
         let mut data = Vec::new();
-        entry.by_ref().take(remaining as u64 + 1).read_to_end(&mut data).map_err(|_| "invalid_entry")?;
-        remaining = remaining.checked_sub(data.len()).ok_or("expansion_limit")?;
+        entry.by_ref().take(report.remaining as u64 + 1).read_to_end(&mut data).map_err(|_| "invalid_entry")?;
+        report.charge(data.len())?;
         if data.len() as u64 != entry.size() {return Err("size_mismatch");}
+        report.part(&name, &data, binary::kind(&data))?;
         if report.format == "skill" {
             if name.rsplit('/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case("skill.md")) {
                 let text = std::str::from_utf8(&data).map_err(|_| "skill_encoding")?;
@@ -227,6 +308,7 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
                 _ => {
                     report.flag(&name, "skill_binary");
                     report.limitations.insert("unreadable_skill_part");
+                    binary::inspect(report, &name, &data)?;
                 }
             }
         } else if name == "mimetype" {
@@ -238,11 +320,13 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
             };
         } else if name.ends_with(".xml") || name.ends_with(".rels") {
             xml(report, &name, &data)?;
+            layout.collect(&name, &data)?;
         } else {
             report.limitations.insert("non_xml_part");
             if name.ends_with("vbaProject.bin") || name.contains("/embeddings/") {
                 report.flag(&name, "active_or_embedded_content");
             }
+            binary::inspect(report, &name, &data)?;
         }
     }
     if report.format == "skill" {
@@ -262,6 +346,7 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
         return Err("missing_content");
     }
     report.limitations.insert("xml_projection_without_rendering");
+    layout.finish(report)?;
     Ok(())
 }
 
@@ -301,10 +386,15 @@ fn xml(report: &mut Report, name: &str, data: &[u8]) -> Result<(), &'static str>
                     match (key.as_ref(),value.as_ref()) {
                         (b"TargetMode","External") => report.flag(name,"external_reference"),
                         (b"hidden","1"|"true") | (b"state","hidden"|"veryHidden") | (b"display","none") => report.flag(name,"hidden_or_deleted"),
-                        (b"color"|b"val"|b"rgb","FFFFFF"|"FFFFFFFF"|"#ffffff") | (b"sz","1"|"2") => report.flag(name,"format_anomaly"),
+                        (b"color"|b"val"|b"rgb","FFFFFF"|"FFFFFFFF"|"#ffffff") | (b"sz","1"|"2") | (b"alpha","0") | (b"show","0") => report.flag(name,"format_anomaly"),
                         _ => {}
                     }
-                    if matches!(key.as_ref(), b"descr"|b"title"|b"Target"|b"href"|b"formula"|b"instr"|b"name"|b"string-value") {
+                    if (tag.as_ref() == b"sz" && key.as_ref() == b"val" && value.parse::<u32>().is_ok_and(|v| v <= 4))
+                        || (key.as_ref() == b"sz" && value.parse::<u32>().is_ok_and(|v| v <= 200))
+                        || (key.as_ref() == b"font-size" && matches!(value.as_ref(), "0pt"|"1pt"|"2pt")) {
+                        report.flag(name, "tiny_text");
+                    }
+                    if matches!(key.as_ref(), b"descr"|b"title"|b"Target"|b"href"|b"formula"|b"instr"|b"name"|b"string-value"|b"tooltip"|b"alt"|b"author") {
                         report.add(name,&value,metadata);
                     }
                 }
@@ -314,35 +404,5 @@ fn xml(report: &mut Report, name: &str, data: &[u8]) -> Result<(), &'static str>
         }
     }
     if !content.trim().is_empty() {report.add(name,&content,metadata);}
-    Ok(())
-}
-
-fn pdf(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
-    let doc = lopdf::Document::load_mem(bytes).map_err(|_| "invalid_pdf")?;
-    if doc.is_encrypted() {return Err("encrypted_pdf");}
-    if doc.objects.len() > 10000 {return Err("object_limit");}
-    report.limitations.insert("pdf_text_layer_only");
-    for (id, object) in &doc.objects {
-        let source = format!("object {}", id.0);
-        if let Ok(dict) = object.as_dict() {
-            for (key, value) in dict.iter() {
-                if matches!(key.as_slice(), b"JS"|b"JavaScript"|b"OpenAction"|b"Launch"|b"AA"|b"EmbeddedFiles"|b"URI") {
-                    report.flag(&source,"pdf_action_or_reference");
-                }
-                if let Ok(raw) = value.as_str() {
-                    if let Ok(text) = std::str::from_utf8(raw) {
-                        report.add(&source,text,true);
-                    } else {report.limitations.insert("pdf_string_encoding");}
-                }
-            }
-        }
-    }
-    let pages = doc.get_pages();
-    if pages.len() > 256 {return Err("page_limit");}
-    for page in pages.keys() {
-        let text = doc.extract_text(&[*page]).map_err(|_| "pdf_text_error")?;
-        if text.trim().is_empty() { report.limitations.insert("empty_pdf_text_layer"); }
-        report.add(&format!("page {page}"), &text, false);
-    }
     Ok(())
 }
