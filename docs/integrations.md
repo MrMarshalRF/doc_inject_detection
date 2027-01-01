@@ -70,6 +70,18 @@ The first form requests a ClawHub version such as 1.2.3. The second downloads a 
 
 ## Release verification
 
+Run `release.yml` against a stable tag after its SDK CI succeeds. The workflow checks the tag against Cargo.toml and the successful push run for that exact commit. After the signed GitHub release is public, the `publish-crate` job uses the `crates-io` environment and Trusted Publishing to publish the crate. GitHub issues a short-lived identity for the job. The registry action revokes its temporary credential on completion.
+
+Use the following check on `main` to test publisher authentication without uploading a package.
+
+```sh
+gh workflow run release.yml --ref main -f check_publisher=true
+```
+
+If publishing fails, inspect the registry first. If the version is absent, rerun the failed job on the same release run. If the version exists, verify its checksum and ownership before taking further action.
+
+The [AMQIC tap](https://github.com/MrMarshalRF/homebrew-tap) checks for a new stable release twice an hour. It verifies the three binary attestations and checksums before updating Homebrew and Scoop in one commit and dispatching installation tests. GitHub may delay scheduled runs. The tap's `sync.yml` also supports a manual check with `check_only=true`.
+
 The manually dispatched release workflow requires a matching version tag. It builds and tests binaries for Linux x86-64, macOS arm64 and Windows x86-64. It publishes a Linux image and verifies GitHub build attestations before creating the release. The workflow uses GitHub's Sigstore-backed provenance. Its presence in source does not establish that any given release was signed.
 
 For a release produced by this workflow, use a current GitHub CLI with access to the repository. Replace the example values with the reviewed tag and full commit.

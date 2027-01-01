@@ -1,6 +1,11 @@
 name: Signed release
 on:
   workflow_dispatch:
+    inputs:
+      check_publisher:
+        description: Verify crates.io OIDC from main without publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -10,19 +15,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate:
+  verify-publisher:
+    if: inputs.check_publisher && github.repository == 'MrMarshalRF/doc_inject_detection' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      id-token: write
+    steps:
+      - name: Verify trusted publisher without uploading a crate
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+  validate:
+    if: "!inputs.check_publisher && github.repository == 'MrMarshalRF/doc_inject_detection'"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Require the matching release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           test "$GITHUB_REF_TYPE" = tag
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version"
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push \
+            --json headBranch,headSha,conclusion |
+            jq -e --arg tag "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" \
+              'map(select(.headBranch == $tag and .headSha == $sha)) | first | .conclusion == "success"' >/dev/null
           cargo test --locked
           cargo package --locked
 
@@ -154,3 +179,38 @@ jobs:
           (cd dist && sha256sum "${files[@]}" > SHA256SUMS)
           test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "Verified image: $IMAGE" "${files[@]/#/dist/}" dist/IMAGE.txt dist/SHA256SUMS LICENSE
+
+  publish-crate:
+    needs: [publish]
+    if: "!inputs.check_publisher && github.repository == 'MrMarshalRF/doc_inject_detection' && github.ref_type == 'tag'"
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm the stable release and check for an existing crate version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" |
+            jq -e --arg tag "$GITHUB_REF_NAME" '.tag_name == $tag and .draft == false and .prerelease == false' >/dev/null
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+          curl -fsS --retry 3 https://index.crates.io/do/c_/doc_inject_detection > "$RUNNER_TEMP/crate-index"
+          jq -se --arg version "$version" \
+            'length > 0 and all(.[]; .name == "doc_inject_detection" and .vers != $version)' \
+            "$RUNNER_TEMP/crate-index" >/dev/null
+      - name: Authenticate through crates.io Trusted Publishing
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish the package verified in the validate job
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --no-verify --registry crates-io
