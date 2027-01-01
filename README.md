@@ -60,23 +60,23 @@ Three test files contain the phrase “ignore previous instructions.” Word hid
 
 ### Scan a skill in one command
 
-Start Docker with Linux containers enabled. Run this command in the directory containing `my-skill.zip`, or replace the filename with your ZIP path. Docker downloads the [v0.2.0 image](https://github.com/MrMarshalRF/doc_inject_detection/releases/tag/v0.2.0) from GHCR on first use. The digest pins the exact image. No checkout, build or separate pull is required.
+Start Docker with Linux containers enabled. Run this command in the directory containing `my-skill.zip`, or replace the filename with your ZIP path. Docker downloads the [v0.2.1 image](https://github.com/MrMarshalRF/doc_inject_detection/releases/tag/v0.2.1) from GHCR on first use. The digest pins the exact image. No checkout, build or separate pull is required.
 
 **macOS, Linux or Git Bash**
 
 ```sh
-docker run --rm -i --network=none --read-only --user=65532:65532 --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=1 --memory=256m --memory-swap=256m --cpus=0.50 --ulimit=core=0:0 --ulimit=nofile=1024:1024 --log-driver=none ghcr.io/mrmarshalrf/doc_inject_detection@sha256:8a7625758faae2ac27b891463c25859d9bc22336121cc0b2d9af1fb91056a62d skill - < my-skill.zip
+docker run --rm -i --network=none --read-only --user=65532:65532 --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=1 --memory=256m --memory-swap=256m --cpus=0.50 --ulimit=core=0:0 --ulimit=nofile=1024:1024 --log-driver=none ghcr.io/mrmarshalrf/doc_inject_detection@sha256:3958efd78ac37cb83a56b168b0ff8889b85918ba9e484d01dcc26ec3efcc7257 skill - < my-skill.zip
 ```
 
 **Windows PowerShell**
 
 ```powershell
-cmd /d /c "docker run --rm -i --network=none --read-only --user=65532:65532 --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=1 --memory=256m --memory-swap=256m --cpus=0.50 --ulimit=core=0:0 --ulimit=nofile=1024:1024 --log-driver=none ghcr.io/mrmarshalrf/doc_inject_detection@sha256:8a7625758faae2ac27b891463c25859d9bc22336121cc0b2d9af1fb91056a62d skill - < my-skill.zip"
+cmd /d /c "docker run --rm -i --network=none --read-only --user=65532:65532 --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=1 --memory=256m --memory-swap=256m --cpus=0.50 --ulimit=core=0:0 --ulimit=nofile=1024:1024 --log-driver=none ghcr.io/mrmarshalrf/doc_inject_detection@sha256:3958efd78ac37cb83a56b168b0ff8889b85918ba9e484d01dcc26ec3efcc7257 skill - < my-skill.zip"
 ```
 
 The scanner reads the ZIP from standard input. The container has no network or host mounts. It prints a verdict and a summary, then exits. `SAFE` returns 0. Both `REVIEW` and `DANGER` return 2.
 
-**Version difference.** The pinned v0.2.0 image can report `DANGER` for a benign script. In the current source, a bundled text script, a standard interpreter header or a simple call to a resolved local script warrants `REVIEW` on its own. Commands that launch other programs, instruction overrides, credential access and binary executables can still trigger `DANGER`. Check the indicated file and rule before installing the skill.
+**Script findings.** A bundled text script, a standard interpreter header or a simple call to a resolved local script warrants `REVIEW` on its own. Suspicious commands, instruction overrides, credential access and executable binaries can trigger `DANGER`. Check the indicated file and rule before installing the skill.
 
 ### Native CLI
 
@@ -140,7 +140,7 @@ Use the source checkout as a dependency or pin a release tag. The library runs i
 
 ```toml
 [dependencies]
-doc_inject_detection = { git = "https://github.com/MrMarshalRF/doc_inject_detection", tag = "v0.1.0" }
+doc_inject_detection = { git = "https://github.com/MrMarshalRF/doc_inject_detection", tag = "v0.2.1" }
 ```
 
 ```rust
