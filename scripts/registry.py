@@ -32,7 +32,7 @@ def source_url(source, revision):
 
 def fetch(url):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    request = urllib.request.Request(url, headers={"User-Agent": "AMQIC-doc-inject/0.2.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": "AMQIC-doc-inject/0.2.1"})
     with opener.open(request, timeout=15) as response:
         if response.status != 200:
             raise ValueError("Download unavailable.")

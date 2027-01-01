@@ -77,7 +77,7 @@ For a release produced by this workflow, use a current GitHub CLI with access to
 ```sh
 set -eu
 repo=MrMarshalRF/doc_inject_detection
-tag=v0.2.0
+tag=v0.2.1
 commit=REVIEWED_COMMIT_SHA
 gh release download "$tag" --repo "$repo" --pattern IMAGE.txt --pattern doc-inject-linux-x86_64
 verify() {
@@ -91,4 +91,4 @@ docker pull "$image"
 export SCAN_IMAGE="$image"
 ```
 
-Stop on any verification failure. For a binary-only installation, run `python3 scripts/install.py v0.2.0` once a signed release exists. The installer checks the live tag and workflow identity, then prints the absolute path of the verified executable. Invoke that path directly. Installation uses a fresh version directory and does not change PATH or overwrite an existing installation.
+Stop on any verification failure. For a binary-only installation, run `python3 scripts/install.py v0.2.1` once a signed release exists. The installer checks the live tag and workflow identity, then prints the absolute path of the verified executable. Invoke that path directly. Installation uses a fresh version directory and does not change PATH or overwrite an existing installation.

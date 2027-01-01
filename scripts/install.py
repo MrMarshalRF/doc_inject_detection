@@ -16,7 +16,7 @@ ASSETS = {
 
 def main():
     parser = argparse.ArgumentParser(description="Install a verified AMQIC release using GitHub CLI.")
-    parser.add_argument("tag", help="Exact version tag, for example v0.2.0")
+    parser.add_argument("tag", help="Exact version tag, for example v0.2.1")
     args = parser.parse_args()
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.tag):
         parser.error("Use a version tag.")

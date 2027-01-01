@@ -65,7 +65,7 @@ def serve():
                 if version not in ("2025-11-25", "2025-06-18", "2025-03-26"):
                     version = "2025-11-25"
                 reply["result"] = {"protocolVersion": version, "capabilities": {"tools": {}},
-                                   "serverInfo": {"name": "doc-inject", "version": "0.2.0"}}
+                                   "serverInfo": {"name": "doc-inject", "version": "0.2.1"}}
                 ready = True
             elif method == "ping":
                 reply["result"] = {}
