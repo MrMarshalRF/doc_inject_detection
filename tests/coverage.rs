@@ -43,6 +43,46 @@ fn package_references_are_separate_and_local() {
 }
 
 #[test]
+fn signed_info_and_package_integrity_are_independent() {
+    let xml = include_str!("fixtures/sample.xml");
+    let inspect = |content: &str, signature: &str| scan(&package(&[
+        ("word/document.xml", content), ("_xmlsignatures/sig1.xml", signature),
+    ]), None).unwrap();
+    let report = inspect("<p>Original</p>", xml);
+    let coverage = &report.signature_coverage[0];
+    assert_eq!(coverage.signers[0].signature_status, "valid");
+    assert_eq!(coverage.signers[0].digest_status, "match");
+    assert_eq!(coverage.references[0].status, "match");
+    let modified = inspect("<p>Modified</p>", xml);
+    assert_eq!(modified.signature_coverage[0].signers[0].signature_status, "valid");
+    assert_eq!(modified.signature_coverage[0].signers[0].digest_status, "mismatch");
+    assert_eq!(modified.signature_coverage[0].references[0].status, "mismatch");
+    let tampered = inspect("<p>Original</p>", &xml.replace("word/document.xml", "word/other.xml"));
+    assert_eq!(tampered.signature_coverage[0].signers[0].signature_status, "invalid");
+    assert!(tampered.findings.iter().any(|f| f.rule == "invalid_cryptographic_signature"));
+    let unsupported = inspect("<p>Original</p>", &xml.replace("REC-xml-c14n-20010315", "unsupported"));
+    assert_eq!(unsupported.signature_coverage[0].signers[0].signature_status, "unsupported_canonicalization");
+}
+
+#[test]
+fn signed_pdf_verifies_with_embedded_public_key() {
+    let original = include_bytes!("fixtures/signed.pdf");
+    let report = scan(original, None).unwrap();
+    let coverage = &report.signature_coverage[0];
+    let signer = &coverage.signers[0];
+    assert_eq!(signer.signature_status, "valid");
+    assert_eq!(signer.digest_status, "match");
+    assert!(signer.subject.as_ref().unwrap().contains("PDF-Synthetic-Test"));
+    assert_eq!(coverage.appended_bytes, Some(0));
+    let mut changed = original.to_vec();
+    let offset = changed.windows(3).position(|v| v == b"600").unwrap();
+    changed[offset] = b'7';
+    let report = scan(&changed, None).unwrap();
+    assert_eq!(report.signature_coverage[0].signers[0].digest_status, "mismatch");
+    assert!(report.findings.iter().any(|f| f.rule == "signature_digest_mismatch"));
+}
+
+#[test]
 fn obfuscation_indicators_do_not_execute_content() {
     let report = scan("pаyload \u{200b} %2f%62%69%6e%2f%73%68 String.fromCharCode(65)".as_bytes(), None).unwrap();
     for rule in ["obfuscation_mixed_script_token", "obfuscation_encoding_construct", "obfuscation_encoded_bytes", "terminal_command"] {

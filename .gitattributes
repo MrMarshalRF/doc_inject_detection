@@ -1,0 +1,3 @@
+# Signed fixture bytes must survive checkout unchanged, including xref whitespace.
+tests/fixtures/signed.pdf binary
+tests/fixtures/sample.xml -text

@@ -14,6 +14,9 @@ mod rich_text;
 mod indicators;
 mod coverage;
 mod obfuscation;
+mod signature;
+mod xml_signature;
+pub use signature::Signer;
 pub use coverage::{SignatureCoverage, Reference, Change};
 
 pub const MAX_INPUT: usize = 16 * 1024 * 1024;
