@@ -11,6 +11,8 @@ python3 -B scripts/guard.py staged
 
 ## GitHub Action and pre-commit
 
+See the [complete pull request workflow](marketplace.md#check-ai-skills-in-pull-requests) for a runnable example pinned to the signed v0.2.1 release.
+
 The gate reads tracked skill packages from the Git index. It includes files under each directory containing SKILL.md. A root-level SKILL.md includes the entire index. Symlinks, submodules, oversized packages and unresolved merges fail the check. Review and danger both return 2. The gate prints a count, including zero when there are no packages.
 
 For GitHub Actions, check out the target with read-only permissions. Pull a previously verified digest from a trusted configuration, then run the composite action pinned to a reviewed commit. Keep the action and digest outside the pull request's control.
