@@ -29,6 +29,16 @@ fn barred(line: &str) -> bool {
 }
 
 pub(super) fn inspect(report: &mut Report, source: &str, text: &str) {
+    if report.format == "skill" {
+        for line in text.lines() {
+            inspect_lines(report, source, line);
+        }
+    } else {
+        inspect_lines(report, source, text);
+    }
+}
+
+fn inspect_lines(report: &mut Report, source: &str, text: &str) {
     let mut command = false;
     let mut reference = false;
     let stream = source.to_ascii_lowercase();

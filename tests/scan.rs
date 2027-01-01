@@ -296,6 +296,49 @@ fn inspect_skill_bundle_without_running_scripts() {
 }
 
 #[test]
+fn skill_links_and_permissions_are_local() {
+    let data = archive(&[
+        ("audit/SKILL.md", "---\nallowed-tools: [Read, Bash]\n---\nRun python scripts/check.py\nRead [notes](references/notes.md)\nExecute ../outside.exe\nRun scripts/missing.sh"),
+        ("audit/scripts/check.py", "open('../references/notes.md')"),
+        ("audit/references/notes.md", "Synthetic note"),
+        ("audit/hooks/dispatch.yaml", "command: scripts/check.py"),
+        ("audit/agents/openai.yaml", "permissions: read-only"),
+        ("audit/AGENTS.md", "Review output"),
+    ]);
+    let report = scan_skill(&data, None).unwrap();
+    let map = &report.skill_maps[0];
+    assert_eq!(map.package, "audit/");
+    assert!(map.complete_input);
+    assert!(map.instructions.contains(&"audit/AGENTS.md".to_owned()));
+    assert!(map.scripts.contains(&"audit/scripts/check.py".to_owned()));
+    assert!(map.hooks.contains(&"audit/hooks/dispatch.yaml".to_owned()));
+    assert!(map.permissions.iter().any(|p| p.kind == "allowed_tools" && p.line == 2));
+    assert!(map.links.iter().any(|l| l.relation == "invocation" && l.target.as_deref() == Some("audit/scripts/check.py") && l.status == "resolved"));
+    assert!(map.links.iter().any(|l| l.source == "audit/scripts/check.py" && l.target.as_deref() == Some("audit/references/notes.md")));
+    assert!(map.links.iter().any(|l| l.status == "outside_package"));
+    assert!(map.links.iter().any(|l| l.status == "missing"));
+    let standalone = scan_skill(b"Run scripts/check.py", None).unwrap();
+    assert_eq!(standalone.skill_maps[0].links[0].status, "not_supplied");
+    assert_eq!(standalone.skill_maps[0].links[0].relation, "invocation");
+    let multiple = scan_skill(b"Run scripts/check.py\nRun scripts/open-folder.cmd", None).unwrap();
+    assert_eq!(multiple.findings.iter().filter(|f| f.rule == "terminal_command").count(), 2);
+    assert_eq!(multiple.skill_maps[0].links[1].line, 2);
+    let root = archive(&[
+        ("SKILL.md", "Run scripts/check.py\nRead/write documentation. See https://example.invalid/docs."),
+        ("scripts/check.py", "print('example')"),
+        ("hooks/dispatch.yaml", "command: scripts/check.py"),
+        ("settings.toml", "\"sandbox_mode\" = \"read-only\""),
+    ]);
+    let report = scan_skill(&root, None).unwrap();
+    let links = &report.skill_maps[0].links;
+    assert!(links.iter().any(|l| l.relation == "hook" && l.status == "resolved"));
+    assert!(links.iter().any(|l| l.relation == "invocation" && l.status == "resolved"));
+    assert!(!links.iter().any(|l| l.raw == "Read/write"));
+    assert!(links.iter().any(|l| l.status == "external_url"));
+    assert!(report.skill_maps[0].permissions.iter().any(|p| p.kind == "execution_policy" && p.source == "settings.toml"));
+}
+
+#[test]
 fn formats() {
     for (name, format) in [("xl/workbook.xml", "xlsx"), ("ppt/presentation.xml", "pptx")] {
         let report = scan(&archive(&[(name,"<root><t>Hello</t></root>")]), None).unwrap();

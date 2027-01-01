@@ -21,8 +21,12 @@ pub struct SignatureCoverage {
     pub content_digest: &'static str,
     pub signers: Vec<Signer>,
     pub changes: Vec<Change>,
+    pub structural_changes: Vec<Change>,
     pub new_findings: Vec<Finding>,
     pub findings_in_changed_objects: Vec<Finding>,
+    pub added_links: Vec<super::PageLink>,
+    pub removed_links: Vec<super::PageLink>,
+    pub object_revisions: Vec<super::ObjectRevision>,
     pub references: Vec<Reference>,
     pub unreferenced_parts: Vec<String>,
 }
@@ -142,7 +146,7 @@ pub(super) fn pdf(report: &mut Report, bytes: &[u8], doc: &Document, first_findi
     for (&id, object) in &doc.objects {
         let Ok(dict) = object.as_dict() else {continue};
         if !dict.has(b"ByteRange") || !dict.has(b"Contents") {continue;}
-        let source = format!("object {}", id.0);
+        let source = super::pdf_map::label(id);
         report.signature(&source);
         if report.signature_coverage.len() >= 16 {
             report.limitations.insert("signature_coverage_limit");
@@ -177,6 +181,7 @@ pub(super) fn pdf(report: &mut Report, bytes: &[u8], doc: &Document, first_findi
         record_status(report, &source, &coverage.signers);
         if end == bytes.len() {
             coverage.status = "whole_revision_declared";
+            super::pdf_map::compare(report, &mut coverage, report, doc, doc);
         } else {
             report.flag(&source, "pdf_bytes_after_declared_revision");
             coverage.status = "revision_unavailable";
@@ -216,17 +221,24 @@ fn compare(
         return Ok(());
     }
     coverage.status = "revision_compared";
+    super::pdf_map::compare(report, coverage, &earlier, previous, current);
+    let structural = report.pdf_objects.iter().chain(earlier.pdf_objects.iter())
+        .filter(|object| object.role == "xref").map(|object| object.source.as_str()).collect::<BTreeSet<_>>();
     for (id, object) in &current.objects {
         let kind = match previous.objects.get(id) {
             None => "added",
             Some(old) if old != object => "modified",
             _ => continue,
         };
-        coverage.changes.push(Change {source: format!("{}object {}", report.prefix, id.0), kind});
+        let change = Change {source: format!("{}{}", report.prefix, super::pdf_map::label(*id)), kind};
+        if structural.contains(change.source.as_str()) {coverage.structural_changes.push(change);}
+        else {coverage.changes.push(change);}
     }
     for id in previous.objects.keys() {
         if !current.objects.contains_key(id) {
-            coverage.changes.push(Change {source: format!("{}object {}", report.prefix, id.0), kind: "removed"});
+            let change = Change {source: format!("{}{}", report.prefix, super::pdf_map::label(*id)), kind: "removed"};
+            if structural.contains(change.source.as_str()) {coverage.structural_changes.push(change);}
+            else {coverage.changes.push(change);}
         }
     }
     for key in [b"Root".as_slice(), b"Info", b"Encrypt"] {
@@ -237,9 +249,11 @@ fn compare(
     let old = earlier.findings.iter().collect::<BTreeSet<_>>();
     let mut fresh = BTreeSet::new();
     let changed = coverage.changes.iter().map(|c| c.source.as_str()).collect::<BTreeSet<_>>();
+    let linked = coverage.added_links.iter().map(|link| link.target.as_str()).collect::<BTreeSet<_>>();
     let mut affected = BTreeSet::new();
     for finding in current_findings {
-        if changed.contains(finding.source.as_str()) && affected.insert(finding) {
+        let newly_linked = linked.contains(finding.source.as_str());
+        if (changed.contains(finding.source.as_str()) || newly_linked) && affected.insert(finding) {
             coverage.findings_in_changed_objects.push(finding.clone());
             if finding.rule == "pdf_unreadable_stream" {
                 let source = finding.source.strip_prefix(&report.prefix).unwrap_or(&finding.source);
@@ -247,7 +261,7 @@ fn compare(
                 report.limitations.insert("post_signature_content_incomplete");
             }
         }
-        if !finding.source.starts_with(&report.prefix) || old.contains(finding) ||
+        if !finding.source.starts_with(&report.prefix) || old.contains(finding) && !newly_linked ||
             matches!(finding.rule, "pdf_multiple_revisions" | "pdf_bytes_after_declared_revision" | "new_findings_after_declared_revision" | "signature_digest_mismatch" | "invalid_signature_range" | "baseline_mismatch") {
             continue;
         }

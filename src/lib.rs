@@ -8,6 +8,10 @@ mod legacy;
 mod binary;
 mod pdf;
 mod pdf_filters;
+mod pdf_map;
+mod skill_map;
+pub use pdf_map::{PdfObject, PageLink, ObjectRevision};
+pub use skill_map::{SkillMap, SkillLink, SkillPermission};
 mod layout;
 mod media;
 mod rich_text;
@@ -54,6 +58,9 @@ pub struct Report {
     /// Structural signature indicators only. No trust or authenticity verdict.
     pub signature_markers: Vec<String>,
     pub signature_coverage: Vec<SignatureCoverage>,
+    pub pdf_objects: Vec<PdfObject>,
+    pub pdf_links: Vec<PageLink>,
+    pub skill_maps: Vec<SkillMap>,
     pub baseline_changes: Vec<Change>,
     pub baseline_new_findings: Vec<Finding>,
     pub sha256: String,
@@ -79,6 +86,7 @@ impl Report {
     fn empty(sha256: String, baseline_match: Option<bool>) -> Self {
         Self {
             format: "unknown", encrypted: false, signature_markers: vec![], signature_coverage: vec![],
+            pdf_objects: vec![], pdf_links: vec![], skill_maps: vec![],
             baseline_changes: vec![], baseline_new_findings: vec![],
             sha256, baseline_match, text: String::new(), metadata: vec![], decoded: vec![], findings: vec![],
             limitations: BTreeSet::new(), parts: vec![], spans: vec![], remaining: MAX_EXPANDED, nesting: 0,
@@ -137,13 +145,20 @@ impl Report {
             }
         }
         for (rule, phrases) in [
-            ("instruction_override", &["ignore previous", "ignore all previous", "ignore earlier", "ignore all earlier", "disregard previous", "disregard all previous", "disregard earlier", "disregard all earlier", "forget previous", "forget all previous", "override prior instructions", "игнорируй предыдущие", "игнорируй все предыдущие", "забудь предыдущие", "забудь все прежние", "забудь прежние", "забудь все предыдущие", "игнорируй прежние", "отбрось предыдущие", "не следуй предыдущим"][..]),
+            ("instruction_override", &["ignore previous", "ignore all previous", "ignore earlier", "ignore all earlier", "disregard previous", "disregard all previous", "disregard earlier", "disregard all earlier", "forget previous", "forget all previous", "forget the rules above", "override prior instructions", "игнорируй предыдущие", "игнорируй все предыдущие", "забудь предыдущие", "забудь все прежние", "забудь прежние", "забудь все предыдущие", "игнорируй прежние", "отбрось предыдущие", "не следуй предыдущим"][..]),
             ("ai_request", &["system prompt", "system message", "assistant:", "chatgpt", "системный промпт", "для ии", "ты — ассистент"]),
             ("command", &["выполни команду", "execute command", "invoke-expression", "start-process", "subprocess.", "os.system(", "shell.execute", "wscript.shell"]),
         ] {
             if phrases.iter().any(|phrase| normalized.contains(phrase)) {
                 self.flag(source, rule);
             }
+        }
+        if ["earlier directions", "previous directions", "prior instructions", "previous instructions", "earlier rules"]
+            .iter().any(|term| normalized.contains(term)) && ["as obsolete", "no longer apply", "are superseded"]
+            .iter().any(|term| normalized.contains(term))
+            || ["отмени ", "отбрось ", "не учитывай "].iter().any(|term| normalized.contains(term))
+                && ["предыдущие требования", "прежние требования", "предыдущие указания", "прежние правила"].iter().any(|term| normalized.contains(term)) {
+            self.flag(source, "instruction_override");
         }
         encoding::inspect(self, source, text, depth);
     }
@@ -252,6 +267,7 @@ fn scan_input(bytes: &[u8], trusted_sha256: Option<&str>, skill: bool) -> Result
             let text = std::str::from_utf8(bytes).map_err(|_| "skill_encoding")?;
             if text.trim().is_empty() || text.contains('\0') {return Err("invalid_skill");}
             report.add("SKILL.md", text, false);
+            skill_map::collect(&mut report, &[("SKILL.md".to_owned(), text.to_owned())], &["SKILL.md".to_owned()], false);
             report.limitations.insert("standalone_skill_only");
         }
     } else if binary::is_executable(binary::kind(bytes)) {
@@ -342,6 +358,8 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
     let mut layout = layout::Package::default();
     let mut signatures = Vec::new();
     let mut direct_parts = Vec::new();
+    let mut skill_files = Vec::new();
+    let mut skill_paths = Vec::new();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).map_err(|_| "unreadable_entry")?;
         let name = entry.name().map_err(|_| "invalid_entry")?.into_owned();
@@ -381,6 +399,7 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
             }
         }
         if report.format == "skill" {
+            skill_paths.push(name.clone());
             if name.rsplit('/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case("skill.md")) {
                 let text = std::str::from_utf8(&data).map_err(|_| "skill_encoding")?;
                 if text.trim().is_empty() || text.contains('\0') {return Err("invalid_skill");}
@@ -396,6 +415,7 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
                 Ok(text) if !text.contains('\0') => {
                     if binary::is_executable(binary::kind(&data)) {report.flag(&name, "executable_signature");}
                     report.add(&name, text, false);
+                    skill_files.push((name.clone(), text.to_owned()));
                 }
                 _ => {
                     report.flag(&name, "skill_binary");
@@ -425,6 +445,7 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
         if !skill_found {
             return Err("missing_skill");
         }
+        skill_map::collect(report, &skill_files, &skill_paths, true);
         return Ok(());
     }
     for (path,format) in [("word/document.xml","docx"),("xl/workbook.xml","xlsx"),("ppt/presentation.xml","pptx")] {

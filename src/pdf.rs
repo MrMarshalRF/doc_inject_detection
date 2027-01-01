@@ -59,16 +59,23 @@ fn inspect_object(
     }
 }
 
-fn inspect_content(report: &mut Report, source: &str, bytes: &[u8]) {
+fn inspect_content(report: &mut Report, source: &str, bytes: &[u8]) -> Vec<Vec<u8>> {
     let Ok(content) = Content::decode(bytes) else {
         report.limitations.insert("unparsed_pdf_stream");
         report.flag(source, "pdf_unreadable_stream");
-        return;
+        return Vec::new();
     };
+    let mut draws = Vec::new();
     let mut text = String::new();
     for op in content.operations {
         let last = op.operands.last();
         match op.operator.as_str() {
+            "Do" => {
+                if let Some(name) = last.and_then(|v| v.as_name().ok()) {
+                    if name.len() <= 256 && draws.len() < 1024 {draws.push(name.to_owned());}
+                    else {report.limitations.insert("pdf_link_limit");}
+                }
+            }
             "Tr" if last.and_then(|v| v.as_i64().ok()).is_some_and(|v| matches!(v, 3 | 7)) => {
                 report.flag(source, "pdf_invisible_text");
             }
@@ -88,6 +95,7 @@ fn inspect_content(report: &mut Report, source: &str, bytes: &[u8]) {
         }
     }
     if !text.trim().is_empty() {report.add(source, &text, false);}
+    draws
 }
 
 pub(super) fn read(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
@@ -116,7 +124,7 @@ pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document
     }
     let mut attachments = BTreeSet::new();
     for (id, object) in &doc.objects {
-        inspect_object(report, &format!("object {}", id.0), object, &mut attachments, 0);
+        inspect_object(report, &super::pdf_map::label(*id), object, &mut attachments, 0);
     }
     for id in attachments.clone() {
         if let Ok(dict) = doc.get_dictionary(id) {
@@ -158,13 +166,19 @@ pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document
         page_sources.insert(page, sources);
     }
     let mut decoded = BTreeMap::new();
+    let mut draws = BTreeMap::new();
+    let structural = super::pdf_map::xrefs(doc, bytes);
     let mut unavailable = BTreeSet::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else {continue};
-        let source = format!("object {}", id.0);
+        let source = super::pdf_map::label(*id);
         let kind = stream.dict.get(b"Type").and_then(Object::as_name).unwrap_or_default();
         let subtype = stream.dict.get(b"Subtype").and_then(Object::as_name).unwrap_or_default();
         let embedded = attachments.contains(id) || kind == b"EmbeddedFile";
+        if structural.contains(id) && !embedded && !page_streams.contains(id) && subtype != b"Form" {
+            report.part(&source, &stream.content, "pdf_xref")?;
+            continue;
+        }
         if embedded {report.flag(&source, "active_or_embedded_content");}
         let data = match super::pdf_filters::decode(report, stream) {
             Ok(data) => data,
@@ -185,13 +199,15 @@ pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document
         if embedded {
             binary::inspect(report, &source, &data)?;
         } else if page_streams.contains(id) || subtype == b"Form" {
-            inspect_content(report, &source, &data);
+            let names = inspect_content(report, &source, &data);
+            if !names.is_empty() {draws.insert(*id, names);}
             if page_streams.contains(id) {decoded.insert(*id, data);}
         } else if kind == b"Metadata" {
             if let Ok(text) = std::str::from_utf8(&data) {
                 report.add(&source, text, true);
             } else {report.limitations.insert("pdf_metadata_encoding");}
-        } else if !font && !matches!(kind, b"XRef"|b"ObjStm") {
+        } else if !font && !(kind == b"ObjStm" && doc.reference_table.entries.values().any(|entry|
+            matches!(entry, lopdf::xref::XrefEntry::Compressed {container, ..} if *container == id.0))) {
             binary::inspect(report, &source, &data)?;
         }
     }
@@ -210,10 +226,10 @@ pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document
         }
     }
     let mut remaining_page_bytes = super::MAX_EXPANDED;
-    for (page, streams) in page_sources {
+    for (&page, streams) in &page_sources {
         let source = format!("page {page}");
         let mut length = 0usize;
-        for id in &streams {
+        for id in streams {
             if unavailable.contains(id) {continue;}
             if let Some(Object::Stream(stream)) = text_doc.objects.get(id) {
                 length = length.saturating_add(stream.content.len());
@@ -235,6 +251,7 @@ pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document
         if text.trim().is_empty() {report.limitations.insert("empty_pdf_text_layer");}
         report.add(&source, &text, false);
     }
+    super::pdf_map::build(report, doc, &page_sources, &draws, &structural);
     if report.compare_revisions {
         super::coverage::pdf(report, bytes, doc, first_finding)?;
     }
