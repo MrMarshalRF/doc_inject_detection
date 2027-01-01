@@ -1,6 +1,26 @@
 //! Static execution indicators. No arguments, paths or scripts are executed.
 use super::Report;
 
+pub(super) fn script_name(name: &str) -> bool {
+    let Some((_, extension)) = name.rsplit_once('.') else { return false };
+    matches!(extension.to_ascii_lowercase().as_str(),
+        "py" | "pyw" | "sh" | "bash" | "zsh" | "ksh" | "fish" | "ps1" | "psm1" |
+        "js" | "mjs" | "cjs" | "ts" | "rb" | "pl" | "php" | "lua" | "bat" | "cmd" |
+        "vbs" | "command" | "ipynb")
+}
+
+fn interpreter_header(line: &str) -> bool {
+    let Some(header) = line.strip_prefix("#!") else { return false };
+    let mut words = header.split_whitespace();
+    let program = match words.next() {
+        Some("/usr/bin/env") => words.next(),
+        Some(path) => path.strip_prefix("/bin/").or_else(|| path.strip_prefix("/usr/bin/")),
+        None => None,
+    };
+    matches!(program, Some("python" | "python3" | "sh" | "bash" | "zsh" | "node" | "ruby" | "perl"))
+        && words.next().is_none()
+}
+
 pub(super) fn executable_name(name: &str) -> bool {
     let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let Some((stem, extension)) = file.rsplit_once('.') else {return false};
@@ -28,17 +48,49 @@ fn barred(line: &str) -> bool {
         .iter().any(|s| line.starts_with(s))
 }
 
+fn language_metadata(source: &str, line: &str) -> bool {
+    let line = line.trim();
+    if source.ends_with(".ipynb") {
+        let Some((key, value)) = line.trim_end_matches(',').split_once(':') else { return false };
+        return matches!(key.trim(), "\"name\"" | "\"language\"" | "\"display_name\"")
+            && matches!(value.trim(), "\"python\"" | "\"python3\"" | "\"python 3\"");
+    }
+    source.ends_with(".py") && matches!(line,
+        "language_info.setdefault(\"name\", \"python\")" | "language_info.setdefault('name', 'python')")
+}
+
 pub(super) fn inspect(report: &mut Report, source: &str, text: &str) {
     if report.format == "skill" {
-        for line in text.lines() {
-            inspect_lines(report, source, line);
+        for (index, line) in text.lines().enumerate() {
+            if language_metadata(source, line) { continue; }
+            if index == 0 && interpreter_header(line) {
+                report.flag(source, "skill_script_header");
+                continue;
+            }
+            if inspect_lines(report, source, line) && report.skill_calls.len() < 1024 {
+                let target = plain_script_target(line).map(str::to_owned);
+                report.skill_calls.push((source.to_owned(), target));
+            }
         }
     } else {
         inspect_lines(report, source, text);
     }
 }
 
-fn inspect_lines(report: &mut Report, source: &str, text: &str) {
+// Only classify a bare invocation with no arguments, shell syntax or substitutions.
+fn plain_script_target(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    let mut path = words.next()?;
+    if matches!(path, "run" | "execute") { path = words.next()?; }
+    if matches!(path, "python" | "python3" | "node" | "bash" | "sh") { path = words.next()?; }
+    if words.next().is_some() || path.len() > 512 || path.starts_with('-')
+        || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) {
+        return None;
+    }
+    Some(path)
+}
+
+fn inspect_lines(report: &mut Report, source: &str, text: &str) -> bool {
     let mut command = false;
     let mut reference = false;
     let stream = source.to_ascii_lowercase();
@@ -86,6 +138,7 @@ fn inspect_lines(report: &mut Report, source: &str, text: &str) {
     }
     if reference {report.flag(source, "executable_reference");}
     if command {report.flag(source, "terminal_command");}
+    command
 }
 
 #[cfg(test)]

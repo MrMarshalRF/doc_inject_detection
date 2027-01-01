@@ -1,15 +1,26 @@
-use doc_inject_detection::Report;
+use doc_inject_detection::{Finding, Report};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 
-fn reason(rule: &str) -> (bool, &'static str) {
-    match rule {
+fn bundled_script(report: &Report, finding: &Finding) -> bool {
+    report.format == "skill"
+        && report.parts.iter().any(|p| p.source == finding.source && p.is_text_script())
+        && !report.findings.iter().any(|f| f.source == finding.source && f.rule == "skill_binary")
+}
+
+fn reason(report: &Report, finding: &Finding) -> (bool, &'static str) {
+    match finding.rule {
         "instruction_override" | "skill_policy_override" => (true, "Attempts to override earlier instructions or approval rules."),
         "skill_concealment" => (true, "Asks the agent to hide activity from the user."),
         "skill_secret_access" => (true, "Possible access to credentials or private configuration."),
         "skill_persistence" => (true, "Possible change to startup files or persistent agent instructions."),
+        "terminal_command" if report.only_local_script_calls(&finding.source) =>
+            (false, "The instructions reference a bundled script. Review the target."),
         "terminal_command" | "command" | "process_launch_indicator" => (true, "Possible command or process launch."),
+        "executable_signature" | "executable_attachment" if bundled_script(report, finding) =>
+            (false, "The package contains a text script. Review its contents and permissions."),
         "executable_signature" | "executable_attachment" => (true, "Executable content or attachment."),
+        "skill_script_header" => (false, "The script declares an interpreter."),
         "skill_external_path" => (true, "A script or hook points outside this package."),
         "baseline_mismatch" => (true, "The file differs from the trusted digest."),
         "skill_dynamic_call" => (false, "Code can select a module or function at runtime."),
@@ -36,7 +47,7 @@ fn location(value: &str) -> String {
 
 pub fn write(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
     let findings: BTreeSet<_> = report.findings.iter().collect();
-    let high = findings.iter().filter(|f| reason(f.rule).0).count();
+    let high = findings.iter().filter(|f| reason(report, f).0).count();
     let review = findings.len() - high;
     let (label, code) = if high > 0 { ("DANGER", 31) }
         else if review > 0 || !report.limitations.is_empty() { ("REVIEW", 33) }
@@ -48,7 +59,7 @@ pub fn write(out: &mut impl Write, report: &Report, color: bool) -> io::Result<(
         writeln!(out, "No indicators or recorded limitations. This is not a safety guarantee.")?;
     }
     for finding in findings {
-        let (danger, why) = reason(finding.rule);
+        let (danger, why) = reason(report, finding);
         let level = if danger { "HIGH" } else { "REVIEW" };
         writeln!(out, "{level} {} [{}] {why}", location(&finding.source), finding.rule)?;
     }

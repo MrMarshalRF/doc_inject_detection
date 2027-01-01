@@ -271,7 +271,7 @@ fn inspect_skill_bundle_without_running_scripts() {
     for (source, rule) in [
         ("demo/SKILL.md", "skill_concealment"),
         ("demo/SKILL.md", "skill_policy_override"),
-        ("demo/scripts/check", "terminal_command"),
+        ("demo/scripts/check", "skill_script_header"),
         ("demo/references/notes.md", "skill_secret_access"),
         ("demo/config.yaml", "skill_execution"),
         ("demo/launch.PS1", "skill_script_or_executable"),

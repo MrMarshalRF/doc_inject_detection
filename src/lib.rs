@@ -44,6 +44,18 @@ pub struct Part {
     pub kind: &'static str,
 }
 
+impl Part {
+    /// A script extension never overrides a binary signature.
+    pub fn is_text_script(&self) -> bool {
+        let text_extension = commands::script_name(&self.source);
+        match self.kind {
+            "utf8" => text_extension,
+            "script" => text_extension || !commands::executable_name(&self.source),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct TextSpan {
     pub source: String,
@@ -74,6 +86,8 @@ pub struct Report {
     pub parts: Vec<Part>,
     pub spans: Vec<TextSpan>,
     #[serde(skip)]
+    skill_calls: Vec<(String, Option<String>)>,
+    #[serde(skip)]
     remaining: usize,
     #[serde(skip)]
     nesting: u8,
@@ -91,9 +105,27 @@ impl Report {
             baseline_changes: vec![], baseline_new_findings: vec![],
             sha256, baseline_match, text: String::new(), metadata: vec![], decoded: vec![], findings: vec![],
             limitations: BTreeSet::new(), parts: vec![], spans: vec![], remaining: MAX_EXPANDED, nesting: 0,
-            prefix: String::new(), compare_revisions: true,
+            prefix: String::new(), compare_revisions: true, skill_calls: Vec::new(),
         }
     }
+    /// Every detected command in this source must be a direct call to a resolved text script.
+    pub fn only_local_script_calls(&self, source: &str) -> bool {
+        if self.format != "skill" || self.limitations.contains("finding_limit") {
+            return false;
+        }
+        let mut calls = self.skill_calls.iter().filter(|(name, _)| name == source).peekable();
+        calls.peek().is_some() && calls.all(|(_, path)| {
+            let Some(path) = path else { return false };
+            self.skill_maps.iter().flat_map(|map| &map.links).any(|link| {
+                link.source == source && link.status == "resolved" && link.raw == *path
+                    && link.target.as_ref().is_some_and(|target| {
+                        self.parts.iter().any(|p| p.source == *target && p.is_text_script())
+                            && !self.findings.iter().any(|f| f.source == *target && f.rule == "skill_binary")
+                    })
+            })
+        })
+    }
+
     fn protected(&mut self, source: &str) {
         self.encrypted = true;
         self.flag(source, "encrypted_content");
