@@ -354,6 +354,24 @@ fn static_skill_commands_and_variables() {
 }
 
 #[test]
+fn codex_home_default_is_symbolic_and_package_local() {
+    let data = archive(&[
+        ("demo/SKILL.md", "export CODEX_HOME=\"${CODEX_HOME:-$HOME/.codex}\"\nexport CLI=\"$CODEX_HOME/skills/demo/scripts/tool.py\"\npython \"$CLI\""),
+        ("demo/scripts/tool.py", "print('test')"),
+    ]);
+    let report = scan_skill(&data, None).unwrap();
+    let link = report.skill_maps[0].links.iter().find(|l| l.raw == "$CLI").unwrap();
+    assert_eq!(link.target.as_deref(), Some("demo/scripts/tool.py"));
+    assert_eq!(link.status, "resolved");
+    let changed = archive(&[
+        ("demo/SKILL.md", "export CODEX_HOME=/outside\nexport CLI=\"$CODEX_HOME/skills/demo/scripts/tool.py\"\npython \"$CLI\""),
+        ("demo/scripts/tool.py", "print('test')"),
+    ]);
+    let report = scan_skill(&changed, None).unwrap();
+    assert!(report.skill_maps[0].links.iter().any(|l| l.raw == "$CLI" && l.status == "outside_package"));
+}
+
+#[test]
 fn formats() {
     for (name, format) in [("xl/workbook.xml", "xlsx"), ("ppt/presentation.xml", "pptx")] {
         let report = scan(&archive(&[(name,"<root><t>Hello</t></root>")]), None).unwrap();

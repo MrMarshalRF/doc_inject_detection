@@ -123,8 +123,14 @@ fn bind(line: &str, bindings: &mut BTreeMap<String, Option<String>>) {
     } else if let Some(v) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
         if v.contains('$') {None} else {Some(v)}
     } else if !value.contains(char::is_whitespace) {Some(value)} else {None};
-    let resolved = literal.filter(|v| !v.contains([';', '|', '&', '(', ')', '`', '!', '"', '\'']))
-        .and_then(|v| expand(v, bindings));
+    // The conventional default for CODEX_HOME still denotes the same
+    // symbolic skills root. Do not read the environment or expand $HOME.
+    let resolved = if name == "CODEX_HOME" && literal == Some("${CODEX_HOME:-$HOME/.codex}") {
+        Some("$CODEX_HOME".to_owned())
+    } else {
+        literal.filter(|v| !v.contains([';', '|', '&', '(', ')', '`', '!', '"', '\'']))
+            .and_then(|v| expand(v, bindings))
+    };
     // Reassignment makes the simple static model ambiguous.
     if bindings.contains_key(name) {bindings.insert(name.to_owned(), None);}
     else {bindings.insert(name.to_owned(), resolved);}
