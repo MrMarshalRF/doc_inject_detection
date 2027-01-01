@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="AMQIC — Inspect before you trust." width="100%">
+</p>
+
 # AMQIC's free guard module for inject detection
 
 [![GitHub stars](https://img.shields.io/github/stars/MrMarshalRF/doc_inject_detection?style=flat)](https://github.com/MrMarshalRF/doc_inject_detection/stargazers)
@@ -6,13 +10,29 @@
 [![SDK CI](https://github.com/MrMarshalRF/doc_inject_detection/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MrMarshalRF/doc_inject_detection/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/MrMarshalRF/doc_inject_detection)](https://github.com/MrMarshalRF/doc_inject_detection/releases/latest)
 
-[AMQIC](https://amqic.ai) · [ORCID](https://orcid.org/0009-0000-3652-5093) · [X](https://x.com/alexmus_amqic) · [Telegram](https://t.me/amqic) · [VK](https://vk.ru/amqic) · [YouTube](https://www.youtube.com/@amqic) · [Instagram](https://www.instagram.com/alex_mus96/)
+[![AMQIC](https://img.shields.io/badge/AMQIC-202124?style=for-the-badge)](https://amqic.ai)
+[![ORCID](https://img.shields.io/badge/ORCID-202124?style=for-the-badge&logo=orcid&logoColor=C4A46B)](https://orcid.org/0009-0000-3652-5093)
+[![Threads](https://img.shields.io/badge/Threads-202124?style=for-the-badge&logo=threads&logoColor=C4A46B)](https://www.threads.com/@alexmus_amqic)
+[![X](https://img.shields.io/badge/X-202124?style=for-the-badge&logo=x&logoColor=C4A46B)](https://x.com/alexmus_amqic)
+[![Telegram](https://img.shields.io/badge/Telegram-202124?style=for-the-badge&logo=telegram&logoColor=C4A46B)](https://t.me/amqic)
+[![YouTube](https://img.shields.io/badge/YouTube-202124?style=for-the-badge&logo=youtube&logoColor=C4A46B)](https://www.youtube.com/@amqic)
+[![Instagram](https://img.shields.io/badge/Instagram-202124?style=for-the-badge&logo=instagram&logoColor=C4A46B)](https://www.instagram.com/alex_mus96/)
 
-**Inspect documents and AI skills before an agent reads them.** This free, MIT-licensed Rust SDK and command-line scanner look for prompt injection, hidden instructions, executable references and changes made after signing. Scans run offline. The rules cover English and Russian.
+**A valid PDF signature can coexist with a hidden command added later.** AMQIC’s open-source Rust SDK and CLI check what the signature covers, compare revisions and show where suspicious content appears.
 
-A PDF can contain a valid signature over an earlier revision and a hidden instruction added later. The scanner checks the signed ranges, compares revisions and maps findings to PDF objects and pages. It reports the signature result separately from the changes.
+Run the scanner offline before giving a document or skill package to an AI agent. It searches English and Russian text for instruction overrides, encoded payloads and signs of executable launches. It also traces skill references to scripts, hooks and configuration files.
 
 [Quick start](#quick-start) · [Rust SDK](#rust-sdk) · [Supported formats](#supported-formats) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Support](SUPPORT.md)
+
+## See a hidden command after signing
+
+<p align="center">
+  <img src="assets/demo.gif" width="100%" alt="Offline PDF scan. The Ed25519 signature and digest match. The scanner detects 672 appended bytes and a hidden Calculator.EXE command on page 1, object 20.">
+</p>
+
+The demo summarizes a real scan of a test PDF. The scanner verifies the Ed25519 signature and digest of the signed revision, then inspects **672 bytes added afterward**. Page 1 now links to object 20, where the scanner finds invisible text instructing the reader to start `Calculator.EXE`. The command remains text throughout the scan.
+
+The CLI returns **2** for review. The report identifies `pdf_invisible_text`, `executable_reference` and `terminal_command`. The animation shows the latest signature and selected findings from the JSON report.
 
 ## Quick start
 
