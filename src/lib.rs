@@ -22,6 +22,7 @@ mod commands;
 mod encoding;
 mod signature;
 mod xml_signature;
+mod xml_references;
 pub use signature::Signer;
 pub use coverage::{SignatureCoverage, Reference, Change};
 
@@ -460,7 +461,7 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
     }
     report.limitations.insert("xml_projection_without_rendering");
     layout.finish(report)?;
-    coverage::package(report, &signatures, &direct_parts)?;
+    coverage::package(report, &signatures, &direct_parts, &mut zip)?;
     Ok(())
 }
 

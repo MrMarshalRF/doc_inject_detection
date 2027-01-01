@@ -65,6 +65,42 @@ fn signed_info_and_package_integrity_are_independent() {
 }
 
 #[test]
+fn manifest_requires_a_matching_signed_object() {
+    let xml = include_str!("fixtures/manifest.xml");
+    let inspect = |content: &str, signature: &str| scan(&package(&[
+        ("word/document.xml", content), ("_xmlsignatures/sig1.xml", signature),
+    ]), None).unwrap();
+    let report = inspect("<p>Original</p>", xml);
+    let signature = &report.signature_coverage[0];
+    assert_eq!(signature.signers[0].signature_status, "valid");
+    assert_eq!(signature.signers[0].digest_status, "match");
+    assert!(signature.references.iter().all(|r| r.authenticated));
+    assert_eq!(signature.authenticated_parts, ["word/document.xml"]);
+    let modified = inspect("<p>Modified</p>", xml);
+    assert_eq!(modified.signature_coverage[0].signers[0].digest_status, "mismatch");
+    let tampered = inspect("<p>Original</p>", &xml.replace("word/document.xml", "word/other.xml"));
+    assert_eq!(tampered.signature_coverage[0].references[0].status, "mismatch");
+    assert!(!tampered.signature_coverage[0].references[1].authenticated);
+}
+
+#[test]
+fn opc_relationship_selection_and_xml_canonicalization() {
+    let rel = "http://schemas.openxmlformats.org/package/2006/relationships";
+    let data = format!(r#"<Relationships xmlns="{rel}"><Relationship Type="test" Id="r2" Target="not-selected"/><Relationship Type="test" Target="a.xml" Id="r1"/></Relationships>"#);
+    let canonical = format!(r#"<Relationships xmlns="{rel}"><Relationship Id="r1" Target="a.xml" TargetMode="Internal" Type="test"></Relationship></Relationships>"#);
+    let digest = STANDARD.encode(Sha256::digest(canonical.as_bytes()));
+    let xml = format!(r#"<Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo><Reference URI="/_rels/.rels"><Transforms><Transform Algorithm="http://schemas.openxmlformats.org/package/2006/RelationshipTransform"><RelationshipReference xmlns="http://schemas.openxmlformats.org/package/2006/digital-signature" SourceId="r1"/></Transform><Transform Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/></Transforms><DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><DigestValue>{digest}</DigestValue></Reference></SignedInfo></Signature>"#);
+    let inspect = |data: &str| scan(&package(&[("_rels/.rels",data), ("word/document.xml","<p/>"), ("_xmlsignatures/sig1.xml",&xml)]),None).unwrap();
+    assert_eq!(inspect(&data).signature_coverage[0].references[0].status,"match");
+    assert_eq!(inspect(&data.replace("a.xml","b.xml")).signature_coverage[0].references[0].status,"mismatch");
+    assert_eq!(inspect(&data.replace("not-selected","other")).signature_coverage[0].references[0].status,"match");
+    let digest = STANDARD.encode(Sha256::digest(b"<p a=\"1\" b=\"2\"></p>"));
+    let odf = format!(r#"<Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo><Reference URI="content.xml"><Transforms><Transform Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/></Transforms><DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><DigestValue>{digest}</DigestValue></Reference></SignedInfo></Signature>"#);
+    let data = package(&[("content.xml","<p b='2' a='1'/>"),("mimetype","application/vnd.oasis.opendocument.text"),("META-INF/documentsignatures.xml",&odf)]);
+    assert_eq!(scan(&data,None).unwrap().signature_coverage[0].references[0].status,"match");
+}
+
+#[test]
 fn signed_pdf_verifies_with_embedded_public_key() {
     let original = include_bytes!("fixtures/signed.pdf");
     let report = scan(original, None).unwrap();

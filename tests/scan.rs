@@ -339,6 +339,21 @@ fn skill_links_and_permissions_are_local() {
 }
 
 #[test]
+fn static_skill_commands_and_variables() {
+    let bytes = archive(&[
+        ("demo/SKILL.md", "export RUNNER=\"$SKILL_DIR/scripts/run.py\"\npython \"$RUNNER\"\npython \"${RUNNER}\"\npython $UNKNOWN/skills/demo/scripts/run.py"),
+        ("demo/scripts/run.py", "print('test')"),
+        ("demo/hooks/dispatch.json", r#"{"hooks":[{"command":["python","scripts/run.py"]}]}"#),
+    ]);
+    let report = scan_skill(&bytes, None).unwrap();
+    let links = &report.skill_maps[0].links;
+    assert!(links.iter().any(|item| item.raw == "$RUNNER" && item.status == "resolved" && item.relation == "invocation"));
+    assert!(links.iter().any(|item| item.raw == "${RUNNER}" && item.status == "resolved"));
+    assert!(links.iter().any(|item| item.raw.starts_with("$UNKNOWN") && item.status == "dynamic"));
+    assert!(links.iter().any(|item| item.source == "demo/hooks/dispatch.json" && item.target.as_deref() == Some("demo/scripts/run.py")));
+}
+
+#[test]
 fn formats() {
     for (name, format) in [("xl/workbook.xml", "xlsx"), ("ppt/presentation.xml", "pptx")] {
         let report = scan(&archive(&[(name,"<root><t>Hello</t></root>")]), None).unwrap();

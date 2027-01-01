@@ -20,6 +20,9 @@ pub struct SkillLink {
     pub source: String,
     pub line: usize,
     pub raw: String,
+    /// Only simple, file-local literal bindings are expanded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<String>,
     pub target: Option<String>,
     pub relation: &'static str,
     pub status: &'static str,
@@ -46,9 +49,9 @@ fn resolve(path: &str, raw: &str, root: &str, files: &BTreeSet<String>, complete
     if let Some(relative) = value.strip_prefix("<path-to-skill>/").or_else(|| value.strip_prefix("$SKILL_DIR/")) {
         value = format!("{root}{relative}");
     } else if value.starts_with('$') {
-        let scope = format!("skills/{root}");
-        if !root.is_empty() && value.contains(&scope) {
-            value = value.split_once(&scope).map(|(_, s)| format!("{root}{s}")).unwrap_or_default();
+        let scope = format!("$CODEX_HOME/skills/{root}");
+        if !root.is_empty() && value.starts_with(&scope) {
+            value = value.strip_prefix(&scope).map(|s| format!("{root}{s}")).unwrap_or_default();
         } else {return ("dynamic", None);}
     } else if !path.split('/').any(|component| matches!(component, "hooks" | "agents")) {
         let directory = path.rsplit_once('/').map(|(dir,_)| dir).unwrap_or_default();
@@ -78,6 +81,84 @@ fn permission(map: &mut SkillMap, source: &str, line: usize, kind: &'static str,
     });
 }
 
+fn variable_name(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && !text.as_bytes()[0].is_ascii_digit()
+        && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn expand(value: &str, bindings: &BTreeMap<String, Option<String>>) -> Option<String> {
+    let mut output = String::new();
+    let mut rest = value;
+    while let Some(pos) = rest.find('$') {
+        output.push_str(&rest[..pos]);
+        rest = &rest[pos + 1..];
+        let (name, tail) = if let Some(braced) = rest.strip_prefix('{') {
+            braced.split_once('}')?
+        } else {
+            let end = rest.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+            rest.split_at(end)
+        };
+        if !variable_name(name) {return None;}
+        if (name == "SKILL_DIR" || name == "CODEX_HOME") && !bindings.contains_key(name) {
+            output.push('$');
+            output.push_str(name);
+        } else {
+            output.push_str(bindings.get(name)?.as_ref()?);
+        }
+        if output.len() > 512 {return None;}
+        rest = tail;
+    }
+    output.push_str(rest);
+    (output.len() <= 512).then_some(output)
+}
+
+fn bind(line: &str, bindings: &mut BTreeMap<String, Option<String>>) {
+    let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+    let Some((name, value)) = line.split_once('=') else {return};
+    let name = name.trim().trim_start_matches('$');
+    if !variable_name(name) || bindings.len() >= 128 && !bindings.contains_key(name) {return;}
+    let value = value.trim();
+    let literal = if let Some(v) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        Some(v)
+    } else if let Some(v) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        if v.contains('$') {None} else {Some(v)}
+    } else if !value.contains(char::is_whitespace) {Some(value)} else {None};
+    let resolved = literal.filter(|v| !v.contains([';', '|', '&', '(', ')', '`', '!', '"', '\'']))
+        .and_then(|v| expand(v, bindings));
+    // Reassignment makes the simple static model ambiguous.
+    if bindings.contains_key(name) {bindings.insert(name.to_owned(), None);}
+    else {bindings.insert(name.to_owned(), resolved);}
+}
+
+fn config_commands(text: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {return vec![]};
+    let mut commands = Vec::new();
+    let mut stack = vec![&value];
+    while let Some(item) = stack.pop() {
+        match item {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    if matches!(key.as_str(), "command" | "cmd" | "script" | "executable") {
+                        if let Some(raw) = value.as_str() {
+                            if raw.len() <= 4096 {commands.push(raw.to_owned());}
+                        } else if let Some(list) = value.as_array() {
+                            if list.len() <= 32 {
+                                let raw = list.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
+                                if raw.len() <= 4096 {commands.push(raw);}
+                            }
+                        }
+                    }
+                    stack.push(value);
+                }
+            }
+            serde_json::Value::Array(list) => stack.extend(list),
+            _ => {}
+        }
+        if commands.len() >= 256 {break;}
+    }
+    commands
+}
+
 pub(super) fn collect(report: &mut Report, texts: &[(String, String)], paths: &[String], complete: bool) {
     let files: BTreeSet<_> = paths.iter().cloned().collect();
     let roots = files.iter().filter(|path| leaf(path).eq_ignore_ascii_case("SKILL.md"))
@@ -104,8 +185,16 @@ pub(super) fn collect(report: &mut Report, texts: &[(String, String)], paths: &[
         }
         let Some(text) = text_by_file.get(name.as_str()) else {continue};
         let mut active_key = None;
-        for (index, line) in text.lines().enumerate() {
-            let number = index + 1;
+        let mut bindings = BTreeMap::new();
+        let mut lines = text.lines().enumerate().map(|(i,line)| (i + 1, line.to_owned(), false)).collect::<Vec<_>>();
+        if lower.ends_with(".json") {
+            for command in config_commands(text) {
+                let line = text.lines().position(|v| v.contains(&command)).map(|v| v+1).unwrap_or(0);
+                lines.push((line,command,true));
+            }
+        }
+        for (number, line, config_command) in lines {
+            bind(&line, &mut bindings);
             let trim = line.trim();
             let declaration = if lower.ends_with(".toml") {
                 trim.split_once('=')
@@ -131,11 +220,11 @@ pub(super) fn collect(report: &mut Report, texts: &[(String, String)], paths: &[
             }
             let mut previous = String::new();
             let clean = line.replace("<path-to-skill>/", "$SKILL_DIR/");
-            for word in clean.split(|c: char| c.is_whitespace() || "'\"\u{60}()[]{};,|=&".contains(c)) {
+            for word in clean.split(|c: char| c.is_whitespace() || "'\"\u{60}()[];,|=&".contains(c)) {
                 let raw = word.trim_matches(|c: char| matches!(c, ':' | '*' | ',')).trim_end_matches('.');
                 if raw.is_empty() {continue;}
                 let path = raw.trim_end_matches(['>', ':']);
-                let invocation = matches!(previous.as_str(), "run" | "execute" | "python" | "python3" | "node" | "bash" | "sh" | "pwsh" | "call" | "запусти");
+                let invocation = config_command || matches!(previous.as_str(), "run" | "execute" | "python" | "python3" | "node" | "bash" | "sh" | "pwsh" | "call" | "запусти" | "command" | "cmd" | "script" | "executable");
                 let candidate = path.contains("://") || ["./", "../", "~/", "$"].iter().any(|prefix| path.starts_with(prefix))
                     || path.as_bytes().get(1..3) == Some(b":\\") || super::commands::executable_name(path)
                     || path.rsplit('/').next().is_some_and(|part| part.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(),
@@ -146,7 +235,12 @@ pub(super) fn collect(report: &mut Report, texts: &[(String, String)], paths: &[
                         report.limitations.insert("skill_link_limit");
                         break;
                     }
-                    let (status, target) = resolve(name, path, root, &files, complete);
+                    let resolved = if path.contains('$') {expand(path, &bindings)} else {Some(path.to_owned())};
+                    let (status, target) = match resolved.as_deref() {
+                        Some(value) => resolve(name, value, root, &files, complete),
+                        None => ("dynamic", None),
+                    };
+                    let expanded = resolved.filter(|s| s != path);
                     let relation = if hook {"hook"}
                         else if invocation {"invocation"}
                         else if path.ends_with(".md") {"instruction_reference"} else {"reference"};
@@ -157,7 +251,7 @@ pub(super) fn collect(report: &mut Report, texts: &[(String, String)], paths: &[
                         report.flag(name, "skill_external_reference");
                     }
                     if status == "missing" && matches!(relation, "invocation" | "hook") {report.flag(name, "skill_missing_target");}
-                    map.links.push(SkillLink {source:name.clone(),line:number,raw:path.to_owned(),target,relation,status});
+                    map.links.push(SkillLink {source:name.clone(),line:number,raw:path.to_owned(),expanded,target,relation,status});
                 }
                 previous = path.to_lowercase();
             }

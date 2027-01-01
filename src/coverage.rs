@@ -29,6 +29,7 @@ pub struct SignatureCoverage {
     pub object_revisions: Vec<super::ObjectRevision>,
     pub references: Vec<Reference>,
     pub unreferenced_parts: Vec<String>,
+    pub authenticated_parts: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +46,9 @@ pub struct Reference {
     pub digest_method: String,
     pub status: &'static str,
     pub transforms: Vec<String>,
+    /// Digest match bound to a verified SignedInfo, including a checked
+    /// same-document reference for Manifest entries.
+    pub authenticated: bool,
 }
 
 fn checked_ranges(dict: &Dictionary, bytes: &[u8]) -> Option<[[usize; 2]; 2]> {
@@ -104,8 +108,16 @@ fn cms_digest(dict: &Dictionary, first: &[u8], second: &[u8], signers: &mut Vec<
     if infos.is_empty() || infos.len() > 8 {return None;}
     let mut mismatch = false;
     let mut incomplete = false;
+    let direct_content = infos.iter().any(|signer| signer.signed_attrs.is_none()).then(|| [first, second].concat());
     for signer in infos {
-        let mut result = super::signature::verify_cms(&signed, signer);
+        let mut result = super::signature::verify_cms(&signed, signer, direct_content.as_deref());
+        if signer.signed_attrs.is_none() {
+            // No messageDigest attribute exists. The signature verifies the
+            // detached bytes themselves, not a separate digest declaration.
+            incomplete = true;
+            signers.push(result);
+            continue;
+        }
         let matched = (|| {
             let attrs = signer.signed_attrs.as_ref()?;
             let mut values = attrs.iter().filter(|a| a.oid.to_string() == "1.2.840.113549.1.9.4");
@@ -181,6 +193,9 @@ pub(super) fn pdf(report: &mut Report, bytes: &[u8], doc: &Document, first_findi
             }
             None => "unsupported_or_missing",
         };
+        if !coverage.signers.is_empty() && coverage.signers.iter().all(|s| s.digest_status == "direct_signature") {
+            coverage.content_digest = "direct_signature";
+        }
         record_status(report, &source, &coverage.signers);
         if end == bytes.len() {
             coverage.status = "whole_revision_declared";
@@ -374,7 +389,8 @@ fn xml_references(data: &[u8]) -> Result<Vec<References>, &'static str> {
     Ok(groups)
 }
 
-pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], direct_parts: &[usize]) -> Result<(), &'static str> {
+pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], direct_parts: &[usize],
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Result<(), &'static str> {
     if signatures.is_empty() {return Ok(());}
     let prefix = report.prefix.clone();
     let parts = direct_parts.iter().filter_map(|index| {
@@ -384,6 +400,7 @@ pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], dir
     }).collect::<BTreeMap<_,_>>();
     for (name, data) in signatures {
         let xml_signers = super::xml_signature::verify(data);
+        let context = super::xml_references::Context::new(data);
         let groups = match xml_references(data) {
             Ok(groups) => groups,
             Err(_) => {
@@ -405,6 +422,7 @@ pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], dir
             source: format!("{prefix}{name}#{}", index + 1), status: "declared_references",
             content_digest: "per_reference", ..Default::default()
         };
+        let aligned = context.as_ref().is_some_and(|ctx| ctx.references_match(index, &refs.iter().map(|(r,_)| r.uri.as_str()).collect::<Vec<_>>()));
         if let Some(signer) = xml_signers.get(index).filter(|_| groups_count == xml_signers.len()) {
             coverage.signers.push(signer.clone());
         }
@@ -414,7 +432,7 @@ pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], dir
             coverage.status = "no_references";
             report.limitations.insert("signature_references_unavailable");
         }
-        for (mut item, expected) in refs {
+        for (position, (mut item, expected)) in refs.into_iter().enumerate() {
             let uri = match item.uri.split_once('?') {
                 Some((path, query)) if name.starts_with("_xmlsignatures/") &&
                     query.starts_with("ContentType=") && !query.contains(['&', '?', '#']) => path,
@@ -422,13 +440,20 @@ pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], dir
             };
             let path = uri.strip_prefix('/').unwrap_or(uri);
             item.status = if uri.starts_with('#') || uri.is_empty() {
-                "internal_reference"
+                let bytes = context.as_ref().filter(|_| aligned).and_then(|ctx| ctx.resolve(index, position, uri, &item.transforms, report, zip, None));
+                match bytes {
+                    Some(data) => reference_digest(&item.digest_method, &expected, &data),
+                    None => "internal_reference",
+                }
             } else if path.contains([':', '\\', '%', '#', '?']) || path.split('/').any(|p| matches!(p,""|"."|"..")) {
                 "unresolved_uri"
             } else if let Some(hash) = parts.get(path) {
                 seen.insert(path.to_owned());
                 if !item.transforms.is_empty() {
-                    "transform_not_checked"
+                    match context.as_ref().filter(|_| aligned).and_then(|ctx| ctx.resolve(index, position, &item.uri, &item.transforms, report, zip, Some(path))) {
+                        Some(data) => reference_digest(&item.digest_method, &expected, &data),
+                        None => "transform_not_checked",
+                    }
                 } else if item.digest_method != "http://www.w3.org/2001/04/xmlenc#sha256" {
                     "unsupported_digest"
                 } else {
@@ -446,6 +471,9 @@ pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], dir
                 report.flag(path, "signature_part_missing");
                 "missing"
             };
+            if item.status == "mismatch" && (uri.starts_with('#') || !item.transforms.is_empty()) {
+                report.flag(if uri.starts_with('#') {name} else {path}, "signature_part_digest_mismatch");
+            }
             if !matches!(item.status, "match" | "mismatch") {report.limitations.insert("signature_reference_not_verified");}
             coverage.references.push(item);
         }
@@ -456,6 +484,32 @@ pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], dir
             } else if !direct.is_empty() && direct.iter().all(|r| r.status == "match") {
                 "match"
             } else {"unsupported_or_missing"};
+            if signer.signature_status == "valid" && !aligned {
+                signer.digest_status = "unsupported_or_missing";
+                report.limitations.insert("signature_reference_mapping_unavailable");
+            } else if signer.signature_status == "valid" {
+                let ids = coverage.references.iter().filter(|r| r.origin == "signed_info" && r.status == "match")
+                    .filter_map(|r| r.uri.strip_prefix('#').map(str::to_owned)).collect::<Vec<_>>();
+                let mut authenticated = BTreeSet::new();
+                for (position, item) in coverage.references.iter_mut().enumerate() {
+                    let bound = item.origin == "signed_info" || context.as_ref().is_some_and(|ctx| ctx.manifest_bound(index, position, &ids));
+                    item.authenticated = item.status == "match" && bound;
+                    if item.authenticated {
+                        let path = item.uri.split('?').next().unwrap_or_default().trim_start_matches('/');
+                        if parts.contains_key(path) && item.transforms.is_empty() {authenticated.insert(path.to_owned());}
+                    }
+                    if item.origin == "manifest" {
+                        if !bound {
+                            report.limitations.insert("manifest_reference_not_authenticated");
+                        } else if matches!(item.status, "missing"|"mismatch"|"invalid_digest") {
+                            signer.digest_status = "mismatch";
+                        } else if !item.authenticated && signer.digest_status == "match" {
+                            signer.digest_status = "unsupported_or_missing";
+                        }
+                    }
+                }
+                coverage.authenticated_parts = authenticated.into_iter().collect();
+            }
         }
         for path in parts.keys() {
             if seen.contains(path) || path.starts_with("_xmlsignatures/") || signatures.iter().any(|(n,_)| n == path) {continue;}
@@ -465,6 +519,13 @@ pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], dir
         }
     }
     Ok(())
+}
+
+fn reference_digest(method: &str, expected: &str, data: &[u8]) -> &'static str {
+    let Some(actual) = digest(method, data, &[]) else {return "unsupported_digest"};
+    let Ok(value) = STANDARD.decode(expected.split_whitespace().collect::<String>()) else {return "invalid_digest"};
+    if value.len() != actual.len() {return "invalid_digest";}
+    if actual == value {"match"} else {"mismatch"}
 }
 
 struct Hex<'a>(&'a [u8]);
@@ -488,6 +549,22 @@ mod tests {
         let mut signers = Vec::new();
         let matched = cms_digest(&dict, data, b"", &mut signers);
         (matched, signers.pop().unwrap())
+    }
+
+    #[test]
+    fn detached_cms_without_attributes_verifies_original_bytes() {
+        let bytes = STANDARD.decode(include_str!("../tests/fixtures/direct.cms.b64").trim()).unwrap();
+        let dict = dictionary! {
+            "SubFilter" => "adbe.pkcs7.detached",
+            "Contents" => Object::String(bytes, StringFormat::Hexadecimal),
+        };
+        for (second, expected) in [(b"-content".as_slice(), "valid"), (b"-changed".as_slice(), "invalid")] {
+            let mut signers = Vec::new();
+            let digest = cms_digest(&dict, b"fixture", second, &mut signers);
+            assert_eq!(digest, None);
+            assert_eq!(signers[0].signature_status, expected);
+            assert_eq!(signers[0].digest_status, "direct_signature");
+        }
     }
 
     #[test]
@@ -560,7 +637,7 @@ mod tests {
         assert_eq!(verify_sample(cms, b"modified").0, Some(false));
         let mut legacy = info.clone();
         legacy.digest_alg.parameters = Some(Any::null());
-        let result = super::super::signature::verify_cms(&signed, &legacy);
+        let result = super::super::signature::verify_cms(&signed, &legacy, None);
         assert_eq!(result.signature_status, "valid");
         assert_eq!(result.profile_warnings, ["ed25519_sha512_parameters_present"]);
         let mut invalid_cert = signed.clone();
@@ -570,15 +647,15 @@ mod tests {
         certificate.tbs_certificate.subject_public_key_info.algorithm.parameters = Some(Any::null());
         certs.0 = [cert].try_into().unwrap();
         invalid_cert.certificates = Some(certs);
-        assert_eq!(super::super::signature::verify_cms(&invalid_cert, &info).signature_status, "unsupported_algorithm");
+        assert_eq!(super::super::signature::verify_cms(&invalid_cert, &info, None).signature_status, "unsupported_algorithm");
         let mut invalid = info.signature.as_bytes().to_vec();
         invalid[0] ^= 1;
         info.signature = OctetString::new(invalid).unwrap();
-        assert_eq!(super::super::signature::verify_cms(&signed, &info).signature_status, "invalid");
+        assert_eq!(super::super::signature::verify_cms(&signed, &info, None).signature_status, "invalid");
         info.signature_algorithm.parameters = Some(Any::null());
-        assert_eq!(super::super::signature::verify_cms(&signed, &info).signature_status, "unsupported_algorithm");
+        assert_eq!(super::super::signature::verify_cms(&signed, &info, None).signature_status, "unsupported_algorithm");
         info.signature_algorithm.parameters = None;
         info.digest_alg.oid = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
-        assert_eq!(super::super::signature::verify_cms(&signed, &info).signature_status, "unsupported_algorithm");
+        assert_eq!(super::super::signature::verify_cms(&signed, &info, None).signature_status, "unsupported_algorithm");
     }
 }

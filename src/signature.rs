@@ -92,8 +92,7 @@ fn cms_algorithm(info: &SignerInfo) -> Option<&'static str> {
     }
 }
 
-pub(super) fn verify_cms(signed: &SignedData, signer: &SignerInfo) -> Signer {
-    let Some(attrs) = &signer.signed_attrs else {return Signer::unavailable("unsupported_signed_attributes")};
+pub(super) fn verify_cms(signed: &SignedData, signer: &SignerInfo, content: Option<&[u8]>) -> Signer {
     let Some(algorithm) = cms_algorithm(signer) else {return Signer::unavailable("unsupported_algorithm")};
     if algorithm == "ed25519" && signed.digest_algorithms.iter().any(|a|
         a.oid == signer.digest_alg.oid && a.parameters.as_ref().is_some_and(|p| p.decode_as::<der::asn1::Null>().is_err())) {
@@ -106,20 +105,27 @@ pub(super) fn verify_cms(signed: &SignedData, signer: &SignerInfo) -> Signer {
     });
     let Some(cert) = candidates.next() else {return Signer::unavailable("certificate_missing")};
     if candidates.next().is_some() {return Signer::unavailable("ambiguous_certificate");}
-    let mut types = attrs.iter().filter(|a| a.oid.to_string() == "1.2.840.113549.1.9.3");
-    let mut digests = attrs.iter().filter(|a| a.oid.to_string() == "1.2.840.113549.1.9.4");
-    let (Some(kind), Some(hash)) = (types.next(), digests.next()) else {return Signer::unavailable("invalid_signed_attributes")};
-    if types.next().is_some() || digests.next().is_some() || kind.values.len() != 1 || hash.values.len() != 1 ||
-        kind.values.iter().next().and_then(|v| v.decode_as::<ObjectIdentifier>().ok()) != Some(signed.encap_content_info.econtent_type) ||
-        !signed.digest_algorithms.iter().any(|a| a.oid == signer.digest_alg.oid) {
+    if !signed.digest_algorithms.iter().any(|a| a.oid == signer.digest_alg.oid) {
         return Signer::unavailable("invalid_signed_attributes");
     }
-    if hash.values.iter().next().and_then(|v| v.decode_as::<der::asn1::OctetString>().ok()).is_none() {
-        return Signer::unavailable("invalid_signed_attributes");
-    }
-    // SignedAttrs is signed as a DER SET OF, not the context-specific [0] wrapper.
-    let Ok(der) = attrs.to_der() else {return Signer::unavailable("invalid_signed_attributes")};
-    let mut result = verify(cert, algorithm, &der, signer.signature.as_bytes());
+    let mut result = if let Some(attrs) = &signer.signed_attrs {
+        let mut types = attrs.iter().filter(|a| a.oid.to_string() == "1.2.840.113549.1.9.3");
+        let mut digests = attrs.iter().filter(|a| a.oid.to_string() == "1.2.840.113549.1.9.4");
+        let (Some(kind), Some(hash)) = (types.next(), digests.next()) else {return Signer::unavailable("invalid_signed_attributes")};
+        if types.next().is_some() || digests.next().is_some() || kind.values.len() != 1 || hash.values.len() != 1 ||
+            kind.values.iter().next().and_then(|v| v.decode_as::<ObjectIdentifier>().ok()) != Some(signed.encap_content_info.econtent_type)
+            || hash.values.iter().next().and_then(|v| v.decode_as::<der::asn1::OctetString>().ok()).is_none() {
+            return Signer::unavailable("invalid_signed_attributes");
+        }
+        // SignedAttrs is a DER SET OF, not the context-specific [0] wrapper.
+        let Ok(der) = attrs.to_der() else {return Signer::unavailable("invalid_signed_attributes")};
+        verify(cert, algorithm, &der, signer.signature.as_bytes())
+    } else {
+        let Some(content) = content else {return Signer::unavailable("unsupported_signed_attributes")};
+        let mut result = verify(cert, algorithm, content, signer.signature.as_bytes());
+        if matches!(result.signature_status, "valid" | "invalid") {result.digest_status = "direct_signature";}
+        result
+    };
     if algorithm == "ed25519" {
         // Some CMS producers encode the SHA-512 parameters as NULL. The
         // signature is still checked over the exact signed attributes.

@@ -58,12 +58,8 @@ fn location(doc: &Document, id: ObjectId) -> (Option<usize>, Option<u32>) {
 
 /// Recognize only streams at offsets used by the parsed xref chain. A claim
 /// of /Type /XRef alone cannot suppress inspection of an arbitrary payload.
-fn classic_previous(bytes: &[u8], at: usize) -> Option<usize> {
-    let data = bytes.get(at..)?.strip_prefix(b"xref")?;
-    let data = &data[..data.len().min(2 * 1024 * 1024)];
-    let end = data.windows(9).position(|s| s == b"startxref")?;
-    let trailer = data[..end].windows(7).position(|s| s == b"trailer")?;
-    let dict = data[trailer + 7..end].trim_ascii().strip_prefix(b"<<")?.strip_suffix(b">>")?;
+fn previous_from_dictionary(dict: &[u8], stream: bool) -> Option<usize> {
+    let dict = dict.trim_ascii().strip_prefix(b"<<")?.strip_suffix(b">>")?;
     // Only accept the plain trailer subset. Ambiguous strings, comments,
     // escaped names and nested dictionaries cannot establish XRef provenance.
     if dict.iter().any(|b| matches!(b, b'(' | b')' | b'%' | b'#'))
@@ -75,11 +71,17 @@ fn classic_previous(bytes: &[u8], at: usize) -> Option<usize> {
         let size = digits.iter().take_while(|b| b.is_ascii_digit()).count();
         std::str::from_utf8(&digits[..size]).ok()?.parse().ok()
     };
-    if number(&data[end + 9..])? != at {return None;}
     let mut depth = 0usize;
     let mut previous = None;
     let mut at_key = false;
+    let mut xref = false;
+    let mut type_key = false;
     for field in dict.split(|v| v.is_ascii_whitespace()).filter(|v| !v.is_empty()) {
+        if depth == 0 && type_key {
+            xref = field == b"/XRef";
+            type_key = false;
+        }
+        if depth == 0 && field == b"/Type" {type_key = true;}
         if at_key {
             if !field.iter().all(u8::is_ascii_digit) {return None;}
             previous = number(field);
@@ -93,18 +95,53 @@ fn classic_previous(bytes: &[u8], at: usize) -> Option<usize> {
             if *byte == b']' {depth = depth.checked_sub(1)?;}
         }
     }
-    if depth != 0 || at_key {return None;}
+    if depth != 0 || at_key || stream && !xref {return None;}
     previous
+}
+
+fn classic_previous(bytes: &[u8], at: usize) -> Option<usize> {
+    let data = bytes.get(at..)?.strip_prefix(b"xref")?;
+    let data = &data[..data.len().min(2 * 1024 * 1024)];
+    let end = data.windows(9).position(|s| s == b"startxref")?;
+    let trailer = data[..end].windows(7).position(|s| s == b"trailer")?;
+    let declared = data[end + 9..].trim_ascii_start().split(|b| b.is_ascii_whitespace()).next()?;
+    if std::str::from_utf8(declared).ok()?.parse::<usize>().ok()? != at {return None;}
+    previous_from_dictionary(&data[trailer + 7..end], false)
+}
+
+// Writers may omit the final XRef stream itself from /Index. The loader has
+// already located startxref, but that stream then has no entry in objects.
+// Follow only a plain XRef header at the loader's exact offset.
+fn unindexed_previous(bytes: &[u8], at: usize) -> Option<usize> {
+    let data = bytes.get(at..)?;
+    let data = &data[..data.len().min(64 * 1024)];
+    let start = data.windows(2).position(|s| s == b"<<")?;
+    let header = data[..start].split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    if header.len() != 3 || header[2] != b"obj" || !header[..2].iter().all(|s| s.iter().all(u8::is_ascii_digit)) {
+        return None;
+    }
+    let end = data[start..].windows(6).position(|s| s == b"stream")? + start;
+    let dict = &data[start..end];
+    let has_key = |key: &[u8]| dict.split(|v| v.is_ascii_whitespace() || *v == b'[').any(|part| part == key);
+    if !has_key(b"/W") || !has_key(b"/Size") {return None;}
+    previous_from_dictionary(dict, true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::classic_previous;
+    use super::{classic_previous, unindexed_previous};
     #[test]
     fn only_top_level_prev_is_a_reference() {
         assert_eq!(classic_previous(b"xref\ntrailer << /Size 7 /Prev 28 >>\nstartxref\n0", 0), Some(28));
         assert_eq!(classic_previous(b"xref\ntrailer << /Other [ /Prev 28 ] >>\nstartxref\n0", 0), None);
         assert_eq!(classic_previous(b"xref\ntrailer << /Info (/Prev 28) >>\nstartxref\n0", 0), None);
+    }
+
+    #[test]
+    fn unindexed_xref_requires_a_structural_header() {
+        let data = b"42 0 obj<< /Type /XRef /W [1 4 1] /Size 43 /Prev 107622 >>\nstream\n";
+        assert_eq!(unindexed_previous(data, 0), Some(107622));
+        assert_eq!(unindexed_previous(b"42 0 obj<< /Type /Form /W [1 4 1] /Size 43 /Prev 22 >>\nstream\n", 0), None);
     }
 }
 
@@ -122,7 +159,8 @@ pub(super) fn xrefs(doc: &Document, bytes: &[u8]) -> BTreeSet<ObjectId> {
     for _ in 0..128 {
         if !visited.insert(at) {break;}
         let Some(&id) = offsets.get(&at) else {
-            let Some(previous) = classic_previous(bytes, at) else {break};
+            let Some(previous) = classic_previous(bytes, at)
+                .or_else(|| (at == doc.xref_start).then(|| unindexed_previous(bytes, at)).flatten()) else {break};
             at = previous;
             continue;
         };

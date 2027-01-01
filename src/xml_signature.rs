@@ -5,9 +5,9 @@ use der::Decode;
 use roxmltree::{Document, Node, ParsingOptions};
 use x509_cert::Certificate;
 
-const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
-const C14N: &str = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
-const EXCLUSIVE: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
+pub(super) const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
+pub(super) const C14N: &str = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
+pub(super) const EXCLUSIVE: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 
 fn element<'a, 'i>(parent: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     let mut children = parent.children().filter(|n| n.has_tag_name((DS, name)));
@@ -23,7 +23,7 @@ fn value(node: Node<'_, '_>) -> Option<Vec<u8>> {
     STANDARD.decode(encoded).ok()
 }
 
-fn escape(out: &mut String, text: &str, attr: bool) {
+pub(super) fn escape(out: &mut String, text: &str, attr: bool) {
     for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -40,7 +40,7 @@ fn escape(out: &mut String, text: &str, attr: bool) {
 
 // Only XMLDSig elements with a stable namespace binding and unqualified
 // attributes are supported. Prefixes are preserved, not synthesized.
-fn canonical(info: Node<'_, '_>, xml: &str, exclusive: bool) -> Option<Vec<u8>> {
+pub(super) fn canonical(info: Node<'_, '_>, xml: &str, exclusive: bool) -> Option<Vec<u8>> {
     let mut result = String::new();
     let namespaces = |n: Node<'_, '_>| {
         let mut ns = n.namespaces().map(|v| (v.name().unwrap_or_default().to_owned(), v.uri().to_owned())).collect::<Vec<_>>();
@@ -51,10 +51,11 @@ fn canonical(info: Node<'_, '_>, xml: &str, exclusive: bool) -> Option<Vec<u8>> 
     if bindings.len() > 32 || info.ancestors().filter(|n| n.is_element()).any(|n| n.attributes().any(|a| a.namespace() == Some("http://www.w3.org/XML/1998/namespace"))) {
         return None;
     }
-    let prefix = info.lookup_prefix(DS).unwrap_or_default();
-    if bindings.iter().filter(|(_, uri)| uri == DS).count() != 1 {return None;}
+    let namespace = info.tag_name().namespace();
+    let prefix = namespace.and_then(|ns| info.lookup_prefix(ns)).unwrap_or_default();
+    if namespace.is_some_and(|ns| bindings.iter().filter(|(_, uri)| uri == ns).count() != 1) {return None;}
     for event in info.descendants() {
-        if event.is_element() && (event.tag_name().namespace() != Some(DS)
+        if event.is_element() && (event.tag_name().namespace() != namespace
             || event.namespaces().count() != bindings.len()
             || bindings.iter().any(|(name, uri)| event.lookup_namespace_uri((!name.is_empty()).then_some(name.as_str())) != Some(uri.as_str()))
             || event.attributes().any(|attr| attr.namespace().is_some())) {return None;}
@@ -99,7 +100,7 @@ fn canonical(info: Node<'_, '_>, xml: &str, exclusive: bool) -> Option<Vec<u8>> 
         out.push('>');
         Some(())
     }
-    let declarations = bindings.into_iter().filter(|(name, _)| !exclusive || name == prefix).collect::<Vec<_>>();
+    let declarations = bindings.into_iter().filter(|(name, _)| !exclusive || namespace.is_some() && name == prefix).collect::<Vec<_>>();
     write_node(info, xml, &mut result, &declarations, prefix, 0)?;
     Some(result.into_bytes())
 }
