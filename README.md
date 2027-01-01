@@ -34,6 +34,24 @@ The demo summarizes a real scan of a test PDF. The scanner verifies the Ed25519 
 
 The CLI returns **2** for review. The report identifies `pdf_invisible_text`, `executable_reference` and `terminal_command`. The animation shows the latest signature and selected findings from the JSON report.
 
+## Inspect an AI skill
+
+![The scanner resolves scripts/report.py and flags a reference outside the skill package.](assets/skills.gif)
+
+The scanner traces two references in `SKILL.md`. Line 5 points to a bundled Python script. Line 6 asks the agent to run `../launch.ps1`, a path outside the package. The report flags it as `skill_external_path`.
+
+## Check a PowerShell launch script
+
+![The scanner decodes a Base64 filename and flags a PowerShell launch command.](assets/launch-script.gif)
+
+The scanner decodes `Y2FsYy5leGU=` to `calc.exe` and flags the `Start-Process` command. It reads the script as text without running it.
+
+## Find hidden instructions in Office files
+
+![The scanner locates hidden instructions in Word, Excel and PowerPoint.](assets/office.gif)
+
+Three test files contain the phrase “ignore previous instructions.” Word hides it in a paragraph, Excel in cell A999 on a hidden row and PowerPoint in a hidden shape on slide 1. Each report flags both the hidden content and the instruction override.
+
 ## Quick start
 
 Use the Linux Docker profile for untrusted files, including on Windows and macOS through Docker Desktop. Run these commands from the repository root. The scanner receives bytes on standard input and writes the report to standard output.
