@@ -1,7 +1,10 @@
 [package]
 name = "doc_inject_detection"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+default-run = "doc-inject"
+readme = "README.md"
+include = ["src/**", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "tests/**", "docs/**", "scripts/*.py", "Dockerfile", "compose.yaml", ".dockerignore", "SECURITY.md"]
 license = "MIT"
 description = "Offline document inspection for prompt injection and hidden content"
 repository = "https://github.com/MrMarshalRF/doc_inject_detection"

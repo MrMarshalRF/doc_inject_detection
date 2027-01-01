@@ -1,0 +1,13 @@
+name: AMQIC skill inspection
+description: Check skill packages in the Git index with an isolated, digest-pinned scanner.
+inputs:
+  image:
+    description: Reviewed GHCR image digest, already available on the runner.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SCAN_IMAGE: ${{ inputs.image }}
+      run: python3 -I "$GITHUB_ACTION_PATH/scripts/guard.py" staged

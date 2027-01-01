@@ -6,8 +6,8 @@ fn alphabet(ch: char) -> bool {
 }
 
 fn decode(report: &mut Report, source: &str, token: &str, depth: usize, explicit: bool) {
-    if token.len() < 12 || token.len() % 4 == 1 {return;}
-    if token.len() > 65536 || report.decoded.len() >= 128 || depth >= 2 {
+    if token.len() < (if explicit { 8 } else { 12 }) || token.len() % 4 == 1 {return;}
+    if token.len() > 65536 || report.decoded.len() >= 128 || depth >= 4 {
         if explicit || token.len() >= 32 {report.limitations.insert("base64_limit");}
         return;
     }
@@ -24,11 +24,19 @@ fn decode(report: &mut Report, source: &str, token: &str, depth: usize, explicit
         if binary::is_executable(kind) {report.flag(source, "executable_signature");}
         report.limitations.insert("base64_binary_partial");
         for run in bytes.split(|b| !b.is_ascii_graphic() && *b != b' ').filter(|v| v.len() >= 6).take(32) {
-            if let Ok(value) = std::str::from_utf8(run) {report.inspect(source, value, 2);}
+            if let Ok(value) = std::str::from_utf8(run) {report.inspect(source, value, depth + 1);}
         }
         return;
     }
-    let Ok(value) = String::from_utf8(bytes) else {
+    let wide = explicit && bytes.len() % 2 == 0 &&
+        (bytes.starts_with(&[0xff, 0xfe]) || bytes.chunks_exact(2).filter(|c| c[1] == 0).count() * 4 >= bytes.len());
+    let decoded = if wide {
+        let (value, _, invalid) = encoding_rs::UTF_16LE.decode(&bytes);
+        (!invalid).then(|| value.into_owned())
+    } else {
+        String::from_utf8(bytes).ok()
+    };
+    let Some(value) = decoded else {
         if explicit {report.flag(source, "base64_binary");}
         return;
     };
@@ -66,10 +74,14 @@ pub(super) fn inspect(report: &mut Report, source: &str, text: &str, depth: usiz
         wrapped.clear();
     }
     for token in text.split(|c: char| !alphabet(c)) {
-        if token.len() < 12 {continue;}
+        if token.len() < 8 {continue;}
         let offset = token.as_ptr() as usize - text.as_ptr() as usize;
         let prefix = &text[..offset];
-        let explicit = prefix.ends_with("base64,") || prefix.ends_with("base64:") || prefix.ends_with("Base64:");
+        let tail = &prefix.as_bytes()[prefix.len().saturating_sub(64)..];
+        let argument = tail.rsplit(|b| b.is_ascii_whitespace()).find(|part| !part.is_empty() && *part != b"\"" && *part != b"'").unwrap_or_default();
+        let powershell = argument.eq_ignore_ascii_case(b"-encodedcommand") || argument.eq_ignore_ascii_case(b"-enc");
+        if token.len() < 12 && !powershell { continue; }
+        let explicit = powershell || prefix.ends_with("base64,") || prefix.ends_with("base64:") || prefix.ends_with("Base64:");
         if !explicit && (prefix.ends_with("://") || prefix.ends_with("..") || (token.starts_with('/') && token[1..].contains('/'))) {continue;}
         decode(report, source, token, depth, explicit);
     }

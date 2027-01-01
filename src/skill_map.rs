@@ -221,7 +221,7 @@ pub(super) fn collect(report: &mut Report, texts: &[(String, String)], paths: &[
                     active_key = Some(kind);
                 } else if !line.starts_with(char::is_whitespace) {active_key = None;}
             } else if let Some(kind) = active_key {
-                if trim.starts_with('-') {permission(map, name, number, kind, trim);}
+                if trim.starts_with("- ") {permission(map, name, number, kind, trim);}
                 else if !trim.is_empty() {active_key = None;}
             }
             let mut previous = String::new();

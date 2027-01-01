@@ -54,7 +54,7 @@ pub(super) fn inspect(report: &mut Report, source: &str, text: &str, depth: usiz
         lower.matches("\"+\"").take(2).count() == 2 || lower.matches('\u{60}').take(4).count() >= 4 && lower.contains("powershell") {
         report.flag(source, "obfuscation_fragmented_string");
     }
-    if depth >= 2 {
+    if depth >= 4 {
         if text.contains("\\x") || text.contains('%') {report.limitations.insert("obfuscation_limit");}
         return;
     }

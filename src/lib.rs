@@ -252,6 +252,7 @@ pub fn scan_skill(bytes: &[u8], trusted_sha256: Option<&str>) -> Result<Report, 
 }
 
 fn scan_input(bytes: &[u8], trusted_sha256: Option<&str>, skill: bool) -> Result<Report, &'static str> {
+    if bytes.is_empty() { return Err("empty_input"); }
     if bytes.len() > MAX_INPUT { return Err("input_limit"); }
     if trusted_sha256.is_some_and(|s| s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit())) {
         return Err("invalid_baseline");
@@ -419,6 +420,9 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
                     skill_files.push((name.clone(), text.to_owned()));
                 }
                 _ => {
+                    if matches!(binary::kind(&data), "png" | "jpeg") {
+                        media::read(report, &name, &data)?;
+                    }
                     report.flag(&name, "skill_binary");
                     report.limitations.insert("unreadable_skill_part");
                     binary::inspect(report, &name, &data)?;

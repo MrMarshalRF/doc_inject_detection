@@ -1,0 +1,7 @@
+- id: doc-inject-skills
+  name: Inspect staged skill packages in Docker
+  entry: doc-inject-staged staged
+  language: python
+  pass_filenames: false
+  always_run: true
+  require_serial: true

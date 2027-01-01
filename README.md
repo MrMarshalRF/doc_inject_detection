@@ -58,6 +58,29 @@ Three test files contain the phrase “ignore previous instructions.” Word hid
 
 ## Quick start
 
+**Native CLI for trusted samples** — install from this checkout with Rust and Cargo.
+
+```sh
+cargo install --path . --locked --bin doc-inject
+doc-inject skill ./my-skill.zip
+doc-inject scan ./report.pdf --pretty
+doc-inject scan ./report.pdf --json > report.json
+```
+
+Use `-` for standard input. For a file named `-`, use `./-`. On Linux the CLI restricts system calls before reading input. On Windows and macOS, use a separate sandbox for untrusted files.
+
+| Verdict | Meaning | Action |
+| --- | --- | --- |
+| SAFE | No rules matched and no limitations were recorded. | Review origin and permissions before use. |
+| REVIEW | Indicators need context or inspection was incomplete. | Inspect the listed parts and resolve limitations. |
+| DANGER | At least one high-risk indicator matched. | Stop installation or agent access pending human review. |
+
+The verdict is a rule-based risk level. It cannot certify safety or establish intent. The summary counts distinct source and rule pairs. The CLI uses color on interactive terminals and respects `NO_COLOR`. JSON and TXT keep their original formats.
+
+[Examples and response steps](docs/skills.md) · [Integrations and release verification](docs/integrations.md) · [Public benchmark](docs/skills.md#benchmark)
+
+### Isolated Docker scan
+
 Use the Linux Docker profile for untrusted files, including on Windows and macOS through Docker Desktop. Run these commands from the repository root. The scanner receives bytes on standard input and writes the report to standard output.
 
 ```sh
@@ -66,6 +89,7 @@ export SCAN_IMAGE=doc-inject:local
 docker compose run -T scan --json < sample.docx > report.json
 docker compose run -T scan --txt < sample.docx > extracted.txt
 docker compose run -T scan --skill --json < skill.zip > skill-report.json
+docker compose run --rm -T scan skill - < skill.zip
 ```
 
 On Windows, use binary redirection through `cmd` from PowerShell to avoid recoding the input.
@@ -141,10 +165,10 @@ python3 -c 'import pathlib,sys; a=pathlib.Path(sys.argv[1]).read_bytes(); b=path
 | DOC, XLS, PPT | Partial OLE stream, Word piece table, BIFF record and PowerPoint text extraction. |
 | TXT, CSV, RTF | UTF-8, UTF-16 with BOM and partial RTF control-word processing. |
 | PNG, JPEG | Selected metadata and comments. OCR and pixel recognition are outside scope. |
-| SKILL.md, skill ZIP | Instructions, scripts, permissions, hooks, file links and possible command execution. |
+| SKILL.md, skill ZIP | Instructions, scripts, permissions, hooks, file links, dynamic calls, possible credential access and command execution. |
 | Embedded content | Executable markers, string extraction and nested PDF, OLE and supported office archives. |
 
-The scanner looks for instruction overrides, obfuscated strings, encoded text, process launches, external references and signs of automatic execution. It does not evaluate formulas or run macros. Base64 decoding is limited to two levels. Nested archives and document extraction are bounded. Unsupported encodings, complex layouts and obfuscation can conceal content.
+The scanner looks for instruction overrides, obfuscated strings, encoded text, process launches, external references and signs of automatic execution. It does not evaluate formulas or run macros. Base64 decoding supports up to four layers, including explicit PowerShell UTF-16LE commands. Nested archives and document extraction are bounded. Unsupported encodings, complex layouts and obfuscation can conceal content.
 
 Each input is limited to 16 MiB. The scanner budgets 32 MiB for expansion and 8 MiB for text output, with at most 1,024 entries per archive. The PDF parser can allocate memory before these checks apply. Use an external timeout and the container limits for untrusted data.
 

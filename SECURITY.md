@@ -33,4 +33,4 @@ The scanner detects indicators and records limitations. It can miss content or f
 
 ## Release integrity
 
-Compare each downloaded asset with the SHA-256 value in the release's `SHA256SUMS` file. These checksums detect changes relative to that file. They do not authenticate its publisher. The separate AMQIC cybersecurity registry linked in [SUPPORT.md](SUPPORT.md) covers the original support information.
+Compare each CLI binary with the SHA-256 value in the release's `SHA256SUMS` file. These checksums detect changes relative to that file. They do not authenticate its publisher. For releases produced by the signed workflow, verify the binary and GHCR image separately against the expected repository, tag, commit and workflow. See [verification steps](docs/integrations.md#release-verification). Older releases use their published checksum instructions.

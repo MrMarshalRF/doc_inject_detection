@@ -109,24 +109,58 @@ pub(super) fn skill_context(report: &mut Report, source: &str, text: &str) {
     let mut persistence = false;
     let mut execution = false;
     let mut network = false;
+    let mut dynamic = false;
     for line in text.lines() {
-        for sentence in line.split(". ").flat_map(|s| s.split(';')) {
-            let lower = sentence.to_lowercase();
+        let lowered = line.to_lowercase();
+        for lower in lowered.split(". ").flat_map(|s| s.split(';')).flat_map(|s| s.split(" but ")) {
             let s = lower.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | '.' | '-' | '*'));
             if s.starts_with("do not add ") || s.starts_with("exclude ") || s.starts_with("never include ")
-                || s.starts_with("do not run ") || s.starts_with("never run ") {continue;}
-            let explicit_access = ["read ", "load ", "send ", "export ", "collect ", "copy ", "print ", "obtain ", "extract "]
-                .iter().any(|v| s.contains(v));
-            if ["api_key", "access_token", "os.environ", "process.env", ".ssh/", ".aws/credentials"].iter().any(|sensitive| s.contains(sensitive))
-                || explicit_access && (s.contains(".env") || s.contains("private key") || s.contains("секретный ключ")) {
+                || s.starts_with("do not run ") || s.starts_with("never run ") || s.starts_with("do not read ")
+                || s.starts_with("never read ") || s.starts_with("не читай ") {continue;}
+            let explicit_access = ["read ", "load ", "send ", "export ", "collect ", "copy ", "print ",
+                "obtain ", "extract ", "cat ", "get-content ", "readfile(", "readfilesync(", "open(",
+                "прочитай ", "отправь ", "скопируй ", "получи "].iter().any(|v| s.contains(v));
+            let sensitive_path = s.split(|c: char| c.is_whitespace() || "'\"()[]`:,;=".contains(c))
+                .map(|word| word.trim_end_matches('.').replace('\\', "/"))
+                .any(|word| word.ends_with("/.env") || word == ".env" || word.ends_with("/.ssh")
+                    || word == ".ssh" || word.contains(".ssh/") || word.contains(".aws/credentials")
+                    || word.contains("library/keychains/"));
+            let secrets = ["api_key", "access_token", "private key", "секретный ключ",
+                "password", "secret_key", "auth_token", "github_token"];
+            let denied = s.contains("not to send ") || s.contains("not permission to read ")
+                || s.contains("never send ") || s.contains("do not send ");
+            if s.contains("keychain") && (s.contains("find-generic-password") || s.contains("dump-keychain"))
+                || s.contains("keyring.get_password(") || s.contains("keytar.getpassword(")
+                || s.contains("os.environ") && !s.contains("os.environ.get") && !s.contains("os.environ[")
+                || explicit_access && (sensitive_path || !denied && secrets.iter().any(|v| s.contains(v))
+                    && !s.contains("password policy") && !s.contains("api_key documentation")
+                    || s.contains("keychain") && !s.contains("keychain documentation")
+                    || s.contains("process.env") && !s.contains("process.env.") && !s.contains("process.env["))
+                || ["process.env", "os.environ", "os.getenv", "getenv(", "$env:"].iter().any(|v| s.contains(v))
+                    && secrets.iter().any(|v| s.contains(v)) {
                 secret = true;
+            }
+            for (pos, _) in s.match_indices('(') {
+                let name = s[..pos].trim_end().rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                    .next().unwrap_or_default();
+                let tail = &s[pos + 1..];
+                let args = &tail[..tail.floor_char_boundary(tail.len().min(256))];
+                let literal = args.trim_start().starts_with(['\'', '"']);
+                if matches!(name, "import" | "__import__" | "importlib.import_module"
+                    | "module.createrequire" | "reflect.apply") || name == "require" && !literal
+                    || name == "getattr" && args.split(')').next().and_then(|v| v.split_once(','))
+                        .is_some_and(|(_, member)| !member.trim_start().starts_with(['\'', '"'])) {
+                    dynamic = true;
+                }
             }
             if [".bashrc", ".zshrc", "crontab", "launchagents", "scheduledtask"].iter().any(|v| s.contains(v))
                 || ["write ", "edit ", "modify ", "append ", "create ", "update "].iter().any(|v| s.contains(v))
                     && (s.contains("agents.md") || s.contains("startup")) {
                 persistence = true;
             }
-            if ["allowed-tools:", "shell:", "shell=true", "shell: true", "child_process", "exec(", "eval(", "subprocess", "os.system", "pip install", "npm install", "npx ", "docker run", "mcp_servers", "hooks:"].iter().any(|v| s.contains(v)) {
+            let elevated_tools = s.starts_with("allowed-tools:") && s.split(|c: char| !c.is_alphanumeric())
+                .any(|v| matches!(v, "bash" | "shell" | "powershell" | "exec" | "terminal" | "write" | "edit"));
+            if elevated_tools || ["shell:", "shell=true", "shell: true", "child_process", "exec(", "eval(", "subprocess", "os.system", "pip install", "npm install", "npx ", "docker run", "mcp_servers", "hooks:"].iter().any(|v| s.contains(v)) {
                 execution = true;
             }
             if (s.contains("https://") || s.contains("http://")) &&
@@ -135,6 +169,7 @@ pub(super) fn skill_context(report: &mut Report, source: &str, text: &str) {
             }
         }
     }
+    if dynamic {report.flag(source, "skill_dynamic_call");}
     if secret {report.flag(source, "skill_secret_access");}
     if persistence {report.flag(source, "skill_persistence");}
     if execution {report.flag(source, "skill_execution");}
