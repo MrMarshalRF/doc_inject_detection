@@ -58,6 +58,26 @@ Three test files contain the phrase “ignore previous instructions.” Word hid
 
 ## Quick start
 
+### Scan a skill in one command
+
+Start Docker with Linux containers enabled. Run this command in the directory containing `my-skill.zip`, or replace the filename with your ZIP path. Docker downloads the [v0.2.0 image](https://github.com/MrMarshalRF/doc_inject_detection/releases/tag/v0.2.0) from GHCR on first use. The digest pins the exact image. No checkout, build or separate pull is required.
+
+**macOS, Linux or Git Bash**
+
+```sh
+docker run --rm -i --network=none --read-only --user=65532:65532 --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=1 --memory=256m --memory-swap=256m --cpus=0.50 --ulimit=core=0:0 --ulimit=nofile=1024:1024 --log-driver=none ghcr.io/mrmarshalrf/doc_inject_detection@sha256:8a7625758faae2ac27b891463c25859d9bc22336121cc0b2d9af1fb91056a62d skill - < my-skill.zip
+```
+
+**Windows PowerShell**
+
+```powershell
+cmd /d /c "docker run --rm -i --network=none --read-only --user=65532:65532 --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=1 --memory=256m --memory-swap=256m --cpus=0.50 --ulimit=core=0:0 --ulimit=nofile=1024:1024 --log-driver=none ghcr.io/mrmarshalrf/doc_inject_detection@sha256:8a7625758faae2ac27b891463c25859d9bc22336121cc0b2d9af1fb91056a62d skill - < my-skill.zip"
+```
+
+The scanner reads the ZIP from standard input. The container has no network or host mounts. It prints a verdict and a summary, then exits. `SAFE` returns 0. Both `REVIEW` and `DANGER` return 2. A bundled script can trigger `DANGER` even when it is benign. Check the indicated file and rule before installing the skill.
+
+### Native CLI
+
 **Native CLI for trusted samples** — install from this checkout with Rust and Cargo.
 
 ```sh
@@ -79,7 +99,7 @@ The verdict is a rule-based risk level. It cannot certify safety or establish in
 
 [Examples and response steps](docs/skills.md) · [Integrations and release verification](docs/integrations.md) · [Public benchmark](docs/skills.md#benchmark)
 
-### Isolated Docker scan
+### Build the Docker image locally
 
 Use the Linux Docker profile for untrusted files, including on Windows and macOS through Docker Desktop. Run these commands from the repository root. The scanner receives bytes on standard input and writes the report to standard output.
 
