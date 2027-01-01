@@ -9,6 +9,8 @@ repository = "https://github.com/MrMarshalRF/doc_inject_detection"
 [dependencies]
 base64 = "0.22"
 cfb = "0.10"
+cms = { version = "0.2.3", default-features = false }
+der = { version = "0.7.10", features = ["alloc"] }
 encoding_rs = "0.8"
 flate2 = "1"
 quick-xml = "0.38"

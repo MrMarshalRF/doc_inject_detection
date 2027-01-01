@@ -29,9 +29,8 @@ fn inspect_object(
         Object::Dictionary(dict) | Object::Stream(Stream {dict, ..}) => {
             for (key, value) in dict.iter() {
                 let key = key.as_slice();
-                if key == b"ByteRange" && dict.has(b"Contents") {
-                    report.signature(source);
-                }
+                if key == b"Contents" && dict.has(b"ByteRange") &&
+                    dict.get(b"Type").and_then(Object::as_name).is_ok_and(|v| matches!(v, b"Sig"|b"DocTimeStamp")) {continue;}
                 if matches!(key, b"JS"|b"JavaScript"|b"OpenAction"|b"Launch"|b"AA"|b"EmbeddedFiles"|b"URI"|b"SubmitForm"|b"GoToR"|b"RichMedia"|b"XFA"|b"EF")
                     || value.as_name().is_ok_and(|v| matches!(v, b"JavaScript"|b"Launch"|b"SubmitForm"|b"GoToR"|b"RichMedia"|b"EmbeddedFile")) {
                     report.flag(source, "pdf_action_or_reference");
@@ -114,6 +113,11 @@ pub(super) fn read(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str
         report.protected("PDF /Encrypt");
         return Ok(());
     }
+    inspect_document(report, bytes, &doc)
+}
+
+pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document) -> Result<(), &'static str> {
+    let first_finding = report.findings.len();
     if doc.objects.len() > 10000 {return Err("object_limit");}
     report.limitations.insert("pdf_text_layer_only");
     if bytes.windows(5).filter(|w| *w == b"%%EOF").take(2).count() > 1 {
@@ -185,6 +189,9 @@ pub(super) fn read(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str
         }
     } else {
         report.limitations.insert("pdf_page_decode_skipped");
+    }
+    if report.compare_revisions {
+        super::coverage::pdf(report, bytes, doc, first_finding)?;
     }
     Ok(())
 }

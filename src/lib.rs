@@ -12,12 +12,15 @@ mod layout;
 mod media;
 mod rich_text;
 mod indicators;
+mod coverage;
+mod obfuscation;
+pub use coverage::{SignatureCoverage, Reference, Change};
 
 pub const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
 const MAX_EXPANDED: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
     pub source: String,
     pub rule: &'static str,
@@ -45,6 +48,9 @@ pub struct Report {
     pub encrypted: bool,
     /// Structural signature indicators only. No trust or authenticity verdict.
     pub signature_markers: Vec<String>,
+    pub signature_coverage: Vec<SignatureCoverage>,
+    pub baseline_changes: Vec<Change>,
+    pub baseline_new_findings: Vec<Finding>,
     pub sha256: String,
     pub baseline_match: Option<bool>,
     pub text: String,
@@ -60,9 +66,20 @@ pub struct Report {
     nesting: u8,
     #[serde(skip)]
     prefix: String,
+    #[serde(skip)]
+    compare_revisions: bool,
 }
 
 impl Report {
+    fn empty(sha256: String, baseline_match: Option<bool>) -> Self {
+        Self {
+            format: "unknown", encrypted: false, signature_markers: vec![], signature_coverage: vec![],
+            baseline_changes: vec![], baseline_new_findings: vec![],
+            sha256, baseline_match, text: String::new(), metadata: vec![], decoded: vec![], findings: vec![],
+            limitations: BTreeSet::new(), parts: vec![], spans: vec![], remaining: MAX_EXPANDED, nesting: 0,
+            prefix: String::new(), compare_revisions: true,
+        }
+    }
     fn protected(&mut self, source: &str) {
         self.encrypted = true;
         self.flag(source, "encrypted_content");
@@ -86,6 +103,7 @@ impl Report {
     }
 
     fn inspect(&mut self, source: &str, text: &str, depth: usize) {
+        obfuscation::inspect(self, source, text, depth);
         if text.chars().any(|c| matches!(c, '\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{2069}'|'\u{feff}')) {
             self.flag(source, "invisible_or_bidi_control");
         }
@@ -166,6 +184,7 @@ impl Report {
             };
             if value.chars().any(|c| c.is_control() && !c.is_whitespace()) {continue;}
             self.flag(source, "base64_text");
+            if depth > 0 { self.flag(source, "obfuscation_multiple_encoding_layers"); }
             self.decoded.push((format!("{}{source}", self.prefix), value.clone()));
             self.inspect(source, &value, depth + 1);
         }
@@ -214,6 +233,45 @@ pub fn scan(bytes: &[u8], trusted_sha256: Option<&str>) -> Result<Report, &'stat
     scan_input(bytes, trusted_sha256, false)
 }
 
+/// Compare a caller-supplied earlier copy against the current file. This does
+/// not establish the provenance or signing time of the earlier copy.
+pub fn compare(previous: &[u8], current: &[u8]) -> Result<Report, &'static str> {
+    let old = scan(previous, None)?;
+    let mut report = scan(current, Some(&old.sha256))?;
+    if old.format != report.format {return Err("baseline_format_mismatch");}
+    if old.encrypted || report.encrypted {return Err("encrypted_comparison");}
+    let prior = old.parts.iter().map(|p| (&p.source, &p.sha256)).collect::<std::collections::BTreeMap<_,_>>();
+    let present = report.parts.iter().map(|p| (&p.source, &p.sha256)).collect::<std::collections::BTreeMap<_,_>>();
+    if prior.len() != old.parts.len() || present.len() != report.parts.len() {
+        return Err("ambiguous_part_identity");
+    }
+    for (&source, hash) in &present {
+        let kind = match prior.get(source) {
+            None => "added",
+            Some(old_hash) if old_hash != hash => "modified",
+            _ => continue,
+        };
+        report.baseline_changes.push(Change {source: source.clone(), kind});
+    }
+    for &source in prior.keys() {
+        if !present.contains_key(source) {
+            report.baseline_changes.push(Change {source: source.clone(), kind: "removed"});
+        }
+    }
+    if old.parts.is_empty() && report.parts.is_empty() && old.sha256 != report.sha256 {
+        report.baseline_changes.push(Change {source: "file".to_owned(), kind: "modified"});
+    }
+    let prior_findings = old.findings.iter().collect::<BTreeSet<_>>();
+    let mut fresh = BTreeSet::new();
+    for finding in &report.findings {
+        if finding.rule != "baseline_mismatch" && !prior_findings.contains(finding) && fresh.insert(finding) {
+            report.baseline_new_findings.push(finding.clone());
+        }
+    }
+    if !old.limitations.is_empty() {report.limitations.insert("baseline_partial_inspection");}
+    Ok(report)
+}
+
 /// Inspect a standalone UTF-8 SKILL.md or a ZIP containing one or more skills.
 pub fn scan_skill(bytes: &[u8], trusted_sha256: Option<&str>) -> Result<Report, &'static str> {
     scan_input(bytes, trusted_sha256, true)
@@ -225,12 +283,8 @@ fn scan_input(bytes: &[u8], trusted_sha256: Option<&str>, skill: bool) -> Result
         return Err("invalid_baseline");
     }
     let sha256 = format!("{:x}", Sha256::digest(bytes));
-    let mut report = Report {
-        format: "unknown", encrypted: false, signature_markers: vec![],
-        baseline_match: trusted_sha256.map(|s| s.eq_ignore_ascii_case(&sha256)),
-        sha256, text: String::new(), metadata: vec![], decoded: vec![], findings: vec![], limitations: BTreeSet::new(),
-        parts: vec![], spans: vec![], remaining: MAX_EXPANDED, nesting: 0, prefix: String::new(),
-    };
+    let baseline_match = trusted_sha256.map(|s| s.eq_ignore_ascii_case(&sha256));
+    let mut report = Report::empty(sha256, baseline_match);
     if report.baseline_match == Some(false) { report.flag("file", "baseline_mismatch"); }
     if skill {
         report.format = "skill";
@@ -324,6 +378,8 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
     let mut names = BTreeSet::new();
     let mut skill_found = false;
     let mut layout = layout::Package::default();
+    let mut signatures = Vec::new();
+    let mut direct_parts = Vec::new();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).map_err(|_| "unreadable_entry")?;
         let name = entry.name().map_err(|_| "invalid_entry")?.into_owned();
@@ -340,12 +396,17 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
         report.charge(data.len())?;
         if data.len() as u64 != entry.size() {return Err("size_mismatch");}
         report.part(&name, &data, binary::kind(&data))?;
+        direct_parts.push(report.parts.len() - 1);
         if report.format != "skill" {
             let lower = name.to_ascii_lowercase();
             if lower.starts_with("_xmlsignatures/") && lower.ends_with(".xml") && !lower.ends_with("origin.xml")
                 || matches!(lower.as_str(), "meta-inf/documentsignatures.xml" | "meta-inf/macrosignatures.xml")
                 || lower.ends_with("vbaprojectsignature.bin") {
                 report.signature(&name);
+                if lower.ends_with(".xml") {
+                    if signatures.len() >= 16 || data.len() > 1024 * 1024 {return Err("signature_limit");}
+                    signatures.push((name.clone(), data.clone()));
+                }
             }
             if lower.ends_with("vbaproject.bin") || lower.contains("/macrosheets/") {
                 report.flag(&name, "macro_container");
@@ -410,6 +471,7 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
     }
     report.limitations.insert("xml_projection_without_rendering");
     layout.finish(report)?;
+    coverage::package(report, &signatures, &direct_parts)?;
     Ok(())
 }
 

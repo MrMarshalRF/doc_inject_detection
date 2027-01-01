@@ -1,0 +1,399 @@
+use super::{Finding, Report};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cms::{content_info::ContentInfo, signed_data::SignedData};
+use der::{asn1::OctetString, Decode, SliceReader};
+use lopdf::{Dictionary, Document, Object};
+use quick_xml::{events::Event, Reader};
+use serde::Serialize;
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Declared coverage and content checks. Never a certificate or signature verdict.
+#[derive(Debug, Serialize, Default)]
+pub struct SignatureCoverage {
+    pub source: String,
+    pub status: &'static str,
+    /// Half-open byte intervals, relative to the containing PDF.
+    pub ranges: Vec<[usize; 2]>,
+    pub revision_end: Option<usize>,
+    pub appended_bytes: Option<usize>,
+    pub covered_sha256: Option<String>,
+    pub content_digest: &'static str,
+    pub changes: Vec<Change>,
+    pub new_findings: Vec<Finding>,
+    pub findings_in_changed_objects: Vec<Finding>,
+    pub references: Vec<Reference>,
+    pub unreferenced_parts: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Change {
+    pub source: String,
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct Reference {
+    pub uri: String,
+    pub digest_method: String,
+    pub status: &'static str,
+    pub transforms: Vec<String>,
+}
+
+fn checked_ranges(dict: &Dictionary, bytes: &[u8]) -> Option<[[usize; 2]; 2]> {
+    let range = dict.get(b"ByteRange").ok()?.as_array().ok()?;
+    let [a, b, c, d] = range.as_slice() else {return None};
+    let number = |v: &Object| usize::try_from(v.as_i64().ok()?).ok();
+    let (a, b, c, d) = (number(a)?, number(b)?, number(c)?, number(d)?);
+    let end = c.checked_add(d)?;
+    if a != 0 || b == 0 || b >= c || d == 0 || end > bytes.len() || c - b > 2 * 1024 * 1024 {
+        return None;
+    }
+    let gap = bytes.get(b..c)?.strip_prefix(b"<")?.strip_suffix(b">")?;
+    let mut packed = Vec::with_capacity(gap.len() / 2);
+    let mut high = None;
+    for &ch in gap {
+        if ch.is_ascii_whitespace() {continue;}
+        let digit = char::from(ch).to_digit(16)? as u8;
+        if let Some(nibble) = high.take() {packed.push(nibble << 4 | digit);} else {high = Some(digit);}
+    }
+    if high.is_some() || packed.is_empty() || packed != dict.get(b"Contents").ok()?.as_str().ok()? {
+        return None;
+    }
+    if !bytes[..end].trim_ascii_end().ends_with(b"%%EOF") {return None;}
+    Some([[0, b], [c, end]])
+}
+
+fn digest(algorithm: &str, first: &[u8], second: &[u8]) -> Option<Vec<u8>> {
+    fn hash<D: Digest>(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut hasher = D::new();
+        hasher.update(first);
+        hasher.update(second);
+        hasher.finalize().to_vec()
+    }
+    match algorithm {
+        "2.16.840.1.101.3.4.2.1" | "http://www.w3.org/2001/04/xmlenc#sha256" => Some(hash::<Sha256>(first, second)),
+        "2.16.840.1.101.3.4.2.2" | "http://www.w3.org/2001/04/xmldsig-more#sha384" => Some(hash::<Sha384>(first, second)),
+        "2.16.840.1.101.3.4.2.3" | "http://www.w3.org/2001/04/xmlenc#sha512" => Some(hash::<Sha512>(first, second)),
+        _ => None,
+    }
+}
+
+fn cms_digest(dict: &Dictionary, first: &[u8], second: &[u8]) -> Option<bool> {
+    let subfilter = dict.get(b"SubFilter").ok()?.as_name().ok()?;
+    if !matches!(subfilter, b"adbe.pkcs7.detached" | b"ETSI.CAdES.detached") {return None;}
+    let contents = dict.get(b"Contents").ok()?.as_str().ok()?;
+    let mut reader = SliceReader::new(contents).ok()?;
+    let info = ContentInfo::decode(&mut reader).ok()?;
+    let trailing = &contents[usize::try_from(der::Reader::position(&reader)).ok()?..];
+    if trailing.iter().any(|v| *v != 0) || info.content_type.to_string() != "1.2.840.113549.1.7.2" {return None;}
+    let signed = info.content.decode_as::<SignedData>().ok()?;
+    if signed.encap_content_info.econtent.is_some() || signed.encap_content_info.econtent_type.to_string() != "1.2.840.113549.1.7.1" {
+        return None;
+    }
+    let infos = signed.signer_infos.0.as_slice();
+    if infos.is_empty() || infos.len() > 8 {return None;}
+    for signer in infos {
+        let attrs = signer.signed_attrs.as_ref()?;
+        let mut values = attrs.iter().filter(|a| a.oid.to_string() == "1.2.840.113549.1.9.4");
+        let attribute = values.next()?;
+        if values.next().is_some() || attribute.values.len() != 1 {return None;}
+        let expected = attribute.values.iter().next()?.decode_as::<OctetString>().ok()?;
+        let actual = digest(&signer.digest_alg.oid.to_string(), first, second)?;
+        if expected.as_bytes() != actual {return Some(false);}
+    }
+    Some(true)
+}
+
+pub(super) fn pdf(report: &mut Report, bytes: &[u8], doc: &Document, first_finding: usize) -> Result<(), &'static str> {
+    let mut compared = 0usize;
+    let current_findings = report.findings[first_finding..].to_vec();
+    for (&id, object) in &doc.objects {
+        let Ok(dict) = object.as_dict() else {continue};
+        if !dict.has(b"ByteRange") || !dict.has(b"Contents") {continue;}
+        let source = format!("object {}", id.0);
+        report.signature(&source);
+        if report.signature_coverage.len() >= 16 {
+            report.limitations.insert("signature_coverage_limit");
+            continue;
+        }
+        let mut coverage = SignatureCoverage {
+            source: format!("{}{source}", report.prefix),
+            status: "invalid_byte_range",
+            content_digest: "not_checked",
+            ..Default::default()
+        };
+        let Some(ranges) = checked_ranges(dict, bytes) else {
+            report.flag(&source, "invalid_signature_range");
+            report.signature_coverage.push(coverage);
+            continue;
+        };
+        let first = &bytes[..ranges[0][1]];
+        let second = &bytes[ranges[1][0]..ranges[1][1]];
+        let end = ranges[1][1];
+        coverage.ranges = ranges.into();
+        coverage.revision_end = Some(end);
+        coverage.appended_bytes = Some(bytes.len() - end);
+        coverage.covered_sha256 = Some(format!("{:x}", Sha256::new().chain_update(first).chain_update(second).finalize()));
+        coverage.content_digest = match cms_digest(dict, first, second) {
+            Some(true) => "match",
+            Some(false) => {
+                report.flag(&source, "signature_digest_mismatch");
+                "mismatch"
+            }
+            None => "unsupported_or_missing",
+        };
+        if end == bytes.len() {
+            coverage.status = "whole_revision_declared";
+        } else {
+            report.flag(&source, "pdf_bytes_after_declared_revision");
+            coverage.status = "revision_unavailable";
+            compared = compared.saturating_add(end);
+            if compared <= super::MAX_EXPANDED && !super::indicators::pdf_encryption_marker(&bytes[..end]) {
+                if let Ok(previous) = Document::load_mem(&bytes[..end]) {
+                    if !previous.is_encrypted() && previous.objects.len() <= 10000 &&
+                        previous.objects.get(&id) == Some(object) {
+                        compare(report, &mut coverage, &bytes[..end], &previous, doc, &current_findings)?;
+                    }
+                }
+            }
+            if coverage.status == "revision_unavailable" {
+                report.limitations.insert("signature_revision_unavailable");
+            }
+        }
+        report.signature_coverage.push(coverage);
+    }
+    Ok(())
+}
+
+fn compare(
+    report: &mut Report, coverage: &mut SignatureCoverage, previous_bytes: &[u8],
+    previous: &Document, current: &Document,
+    current_findings: &[Finding],
+) -> Result<(), &'static str> {
+    let mut earlier = Report::empty(String::new(), None);
+    earlier.compare_revisions = false;
+    earlier.format = "pdf";
+    earlier.prefix = report.prefix.clone();
+    earlier.nesting = report.nesting;
+    earlier.remaining = report.remaining;
+    let result = super::pdf::inspect_document(&mut earlier, previous_bytes, previous);
+    report.remaining = earlier.remaining;
+    if result.is_err() {
+        report.limitations.insert("prior_revision_scan_incomplete");
+        return Ok(());
+    }
+    coverage.status = "revision_compared";
+    for (id, object) in &current.objects {
+        let kind = match previous.objects.get(id) {
+            None => "added",
+            Some(old) if old != object => "modified",
+            _ => continue,
+        };
+        coverage.changes.push(Change {source: format!("{}object {}", report.prefix, id.0), kind});
+    }
+    for id in previous.objects.keys() {
+        if !current.objects.contains_key(id) {
+            coverage.changes.push(Change {source: format!("{}object {}", report.prefix, id.0), kind: "removed"});
+        }
+    }
+    for key in [b"Root".as_slice(), b"Info", b"Encrypt"] {
+        if previous.trailer.get(key).ok() != current.trailer.get(key).ok() {
+            coverage.changes.push(Change {source: format!("{}trailer /{}", report.prefix, String::from_utf8_lossy(key)), kind: "modified"});
+        }
+    }
+    let old = earlier.findings.iter().collect::<BTreeSet<_>>();
+    let mut fresh = BTreeSet::new();
+    let changed = coverage.changes.iter().map(|c| c.source.as_str()).collect::<BTreeSet<_>>();
+    let mut affected = BTreeSet::new();
+    for finding in current_findings {
+        if changed.contains(finding.source.as_str()) && affected.insert(finding) {
+            coverage.findings_in_changed_objects.push(finding.clone());
+        }
+        if !finding.source.starts_with(&report.prefix) || old.contains(finding) ||
+            matches!(finding.rule, "pdf_multiple_revisions" | "pdf_bytes_after_declared_revision" | "new_findings_after_declared_revision" | "signature_digest_mismatch" | "invalid_signature_range" | "baseline_mismatch") {
+            continue;
+        }
+        if fresh.insert(finding) {coverage.new_findings.push(finding.clone());}
+    }
+    if !coverage.new_findings.is_empty() {
+        report.flag("file", "new_findings_after_declared_revision");
+    }
+    Ok(())
+}
+
+// Parse declared package references without dereferencing network or file URIs.
+type References = Vec<(Reference, String)>;
+fn xml_references(data: &[u8]) -> Result<Vec<References>, &'static str> {
+    let mut reader = Reader::from_reader(data);
+    reader.config_mut().expand_empty_elements = true;
+    let mut refs = Vec::new();
+    let mut groups = Vec::new();
+    let mut count = 0;
+    let mut in_signature = false;
+    let mut depth = 0usize;
+    let mut parent_tags: Vec<Vec<u8>> = Vec::new();
+    let mut reference_depth = 0;
+    let mut has_digest = false;
+    let mut has_method = false;
+    let mut active = None;
+    let mut digest_value = String::new();
+    let mut reading_digest = false;
+    loop {
+        match reader.read_event().map_err(|_| "signature_xml")? {
+            Event::Eof => break,
+            Event::DocType(_) => return Err("signature_xml"),
+            Event::Start(e) => {
+                let tag = e.local_name();
+                if reading_digest {return Err("ambiguous_signature_digest");}
+                depth += 1;
+                if depth > 128 {return Err("signature_depth_limit");}
+                if tag.as_ref() == b"Signature" {
+                    if in_signature || groups.len() >= 16 {return Err("signature_limit");}
+                    in_signature = true;
+                }
+                if tag.as_ref() == b"Reference" {
+                    if !parent_tags.last().is_some_and(|p| matches!(p.as_slice(), b"SignedInfo" | b"Manifest")) {
+                        return Err("ambiguous_signature_reference");
+                    }
+                    count += 1;
+                    if !in_signature || active.is_some() || count > 1024 {return Err("signature_reference_limit");}
+                    reference_depth = depth;
+                    has_digest = false;
+                    has_method = false;
+                    active = Some(Reference::default());
+                    digest_value.clear();
+                }
+                parent_tags.push(tag.as_ref().to_vec());
+                if let Some(item) = &mut active {
+                    if tag.as_ref() == b"DigestValue" {
+                        if has_digest || depth != reference_depth + 1 {return Err("ambiguous_signature_digest");}
+                        has_digest = true;
+                        reading_digest = true;
+                    }
+                    if tag.as_ref() == b"DigestMethod" {
+                        if has_method || depth != reference_depth + 1 {return Err("ambiguous_signature_digest");}
+                        has_method = true;
+                    }
+                    if tag.as_ref() == b"Transform" {item.transforms.push(String::new());}
+                    for attr in e.attributes() {
+                        let attr = attr.map_err(|_| "signature_xml")?;
+                        let value = attr.unescape_value().map_err(|_| "signature_xml")?;
+                        if value.len() > 1024 {return Err("signature_value_limit");}
+                        match (tag.as_ref(), attr.key.as_ref()) {
+                            (b"Reference", b"URI") => item.uri = value.into_owned(),
+                            (b"DigestMethod", b"Algorithm") => item.digest_method = value.into_owned(),
+                            (b"Transform", b"Algorithm") => *item.transforms.last_mut().ok_or("signature_xml")? = value.into_owned(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Event::Text(t) if reading_digest => {
+                if digest_value.len() + t.len() > 512 {return Err("signature_value_limit");}
+                digest_value.push_str(&t.decode().map_err(|_| "signature_xml")?);
+            }
+            Event::CData(_) | Event::GeneralRef(_) if reading_digest => return Err("ambiguous_signature_digest"),
+            Event::End(e) => {
+                if e.local_name().as_ref() == b"DigestValue" {reading_digest = false;}
+                if e.local_name().as_ref() == b"Reference" {
+                    refs.push((active.take().ok_or("signature_xml")?, std::mem::take(&mut digest_value)));
+                }
+                if e.local_name().as_ref() == b"Signature" {
+                    groups.push(std::mem::take(&mut refs));
+                    in_signature = false;
+                }
+                depth = depth.checked_sub(1).ok_or("signature_xml")?;
+                parent_tags.pop();
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {return Err("signature_xml");}
+    if groups.is_empty() {groups.push(Vec::new());}
+    Ok(groups)
+}
+
+pub(super) fn package(report: &mut Report, signatures: &[(String, Vec<u8>)], direct_parts: &[usize]) -> Result<(), &'static str> {
+    if signatures.is_empty() {return Ok(());}
+    let prefix = report.prefix.clone();
+    let parts = direct_parts.iter().filter_map(|index| {
+        let p = &report.parts[*index];
+        let path = p.source.strip_prefix(&prefix)?;
+        Some((path.to_string(), p.sha256.clone()))
+    }).collect::<BTreeMap<_,_>>();
+    for (name, data) in signatures {
+        let groups = match xml_references(data) {
+            Ok(groups) => groups,
+            Err(_) => {
+                report.flag(name, "invalid_signature_references");
+                report.limitations.insert("signature_references_unavailable");
+                continue;
+            }
+        };
+        for (index, refs) in groups.into_iter().enumerate() {
+        if report.signature_coverage.len() >= 16 {
+            report.limitations.insert("signature_coverage_limit");
+            return Ok(());
+        }
+        let mut coverage = SignatureCoverage {
+            source: format!("{prefix}{name}#{}", index + 1), status: "declared_references",
+            content_digest: "per_reference", ..Default::default()
+        };
+        let mut seen = BTreeSet::new();
+        if refs.is_empty() {
+            coverage.status = "no_references";
+            report.limitations.insert("signature_references_unavailable");
+        }
+        for (mut item, expected) in refs {
+            let uri = match item.uri.split_once('?') {
+                Some((path, query)) if name.starts_with("_xmlsignatures/") &&
+                    query.starts_with("ContentType=") && !query.contains(['&', '?', '#']) => path,
+                _ => item.uri.as_str(),
+            };
+            let path = uri.strip_prefix('/').unwrap_or(uri);
+            item.status = if uri.starts_with('#') || uri.is_empty() {
+                "internal_reference"
+            } else if path.contains([':', '\\', '%', '#', '?']) || path.split('/').any(|p| matches!(p,""|"."|"..")) {
+                "unresolved_uri"
+            } else if let Some(hash) = parts.get(path) {
+                seen.insert(path.to_owned());
+                if !item.transforms.is_empty() {
+                    "transform_not_checked"
+                } else if item.digest_method != "http://www.w3.org/2001/04/xmlenc#sha256" {
+                    "unsupported_digest"
+                } else {
+                    let value = expected.split_whitespace().collect::<String>();
+                    match STANDARD.decode(value) {
+                        Ok(bytes) if bytes.len() == 32 && format!("{:x}", Hex(&bytes)) == *hash => "match",
+                        Ok(bytes) if bytes.len() == 32 => {
+                            report.flag(path, "signature_part_digest_mismatch");
+                            "mismatch"
+                        }
+                        _ => "invalid_digest",
+                    }
+                }
+            } else {
+                report.flag(path, "signature_part_missing");
+                "missing"
+            };
+            if !matches!(item.status, "match" | "mismatch") {report.limitations.insert("signature_reference_not_verified");}
+            coverage.references.push(item);
+        }
+        for path in parts.keys() {
+            if seen.contains(path) || path.starts_with("_xmlsignatures/") || signatures.iter().any(|(n,_)| n == path) {continue;}
+            coverage.unreferenced_parts.push(path.clone());
+        }
+        report.signature_coverage.push(coverage);
+        }
+    }
+    Ok(())
+}
+
+struct Hex<'a>(&'a [u8]);
+impl std::fmt::LowerHex for Hex<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {write!(out, "{byte:02x}")?;}
+        Ok(())
+    }
+}
