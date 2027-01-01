@@ -31,8 +31,23 @@ fn barred(line: &str) -> bool {
 pub(super) fn inspect(report: &mut Report, source: &str, text: &str) {
     let mut command = false;
     let mut reference = false;
+    let stream = source.to_ascii_lowercase();
+    let vba_metadata = stream.ends_with("/vba/_vba_project") || stream.contains("/vba/__srp_");
     for line in text.lines().flat_map(|line| line.split(". ")) {
         let excluded = barred(line);
+        // A VBA type-library record can contain an absolute path to the host
+        // application. Keep the reference, but don't infer a launch from it.
+        let line = line.trim();
+        if vba_metadata {
+            let path = if line.starts_with("*\\g{") {
+                line.split('#').nth(3).unwrap_or_default()
+            } else {line};
+            if path.as_bytes().get(1..3) == Some(b":\\") && path.ends_with(".exe")
+                && !path.contains([';', '|', '&', '\n', '\r']) {
+                reference = true;
+                continue;
+            }
+        }
         if !excluded && line.contains("$(") {command = true;}
         let mut previous = "";
         let mut words = line.split(|c: char| c.is_whitespace() || ";\"'|&()<>".contains(c)).filter(|w| !w.is_empty()).peekable();
@@ -61,6 +76,22 @@ pub(super) fn inspect(report: &mut Report, source: &str, text: &str) {
     }
     if reference {report.flag(source, "executable_reference");}
     if command {report.flag(source, "terminal_command");}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vba_library_reference_is_distinct_from_a_command() {
+        let mut report = Report::empty(String::new(), None);
+        inspect(&mut report, "/VBA/__SRP_0", "c:\\program files\\office\\excel.exe");
+        inspect(&mut report, "/VBA/_VBA_PROJECT", "*\\g{test}#1.0#0#c:\\office\\excel.exe#excel object library");
+        assert!(report.findings.iter().all(|f| f.rule == "executable_reference"));
+        assert_eq!(report.findings.len(), 2);
+        inspect(&mut report, "/VBA/__SRP_0", "run c:\\program files\\office\\excel.exe");
+        assert!(report.findings.iter().any(|f| f.rule == "terminal_command"));
+    }
 }
 
 pub(super) fn skill_context(report: &mut Report, source: &str, text: &str) {
