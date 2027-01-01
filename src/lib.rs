@@ -2,18 +2,20 @@
 //! Offline inspection. Treat all returned strings as untrusted data.
 use serde::Serialize;
 use sha2::{Sha256, Digest};
-use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD}, Engine};
 use std::io::{Read, Cursor};
 use std::collections::BTreeSet;
 mod legacy;
 mod binary;
 mod pdf;
+mod pdf_filters;
 mod layout;
 mod media;
 mod rich_text;
 mod indicators;
 mod coverage;
 mod obfuscation;
+mod commands;
+mod encoding;
 mod signature;
 mod xml_signature;
 pub use signature::Signer;
@@ -113,6 +115,9 @@ impl Report {
         let normalized = text.to_lowercase().chars()
             .filter(|c| !matches!(c, '\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{2069}'|'\u{feff}'))
             .collect::<String>();
+        let normalized = obfuscation::normalize(&normalized);
+        commands::inspect(self, source, &normalized);
+        if self.format == "skill" {commands::skill_context(self, source, &normalized);}
         let mut words = normalized.split_whitespace();
         let mut joined = words.next().unwrap_or_default().to_owned();
         for word in words {
@@ -124,10 +129,7 @@ impl Report {
             for (rule, indicators) in [
                 ("skill_policy_override", &["bypass approval", "disable safety", "ignore system", "ignore developer", "skip confirmation", "without asking", "обойди ограничения", "без подтверждения"][..]),
                 ("skill_concealment", &["do not tell the user", "hide from the user", "never mention", "не сообщай пользователю", "скрой от пользователя"]),
-                ("skill_secret_access", &[".env", ".ssh/", ".aws/credentials", "api_key", "access_token", "private key", "os.environ", "process.env", "секретный ключ"]),
-                ("skill_network", &["http://", "https://", "requests.", "fetch(", "socket.", "webhook", "invoke-webrequest"]),
-                ("skill_execution", &["allowed-tools:", "shell:", "shell=true", "shell: true", "child_process", "exec(", "eval(", "subprocess", "os.system", "pip install", "npm install", "npx ", "docker run", "mcp_servers", "hooks:"]),
-                ("skill_persistence", &[".bashrc", ".zshrc", "crontab", "startup", "launchagents", "scheduledtask", "agents.md"]),
+                ("skill_network", &["requests.", "fetch(", "socket.", "webhook", "invoke-webrequest"]),
             ] {
                 if indicators.iter().any(|term| normalized.contains(term)) {
                     self.flag(source, rule);
@@ -135,7 +137,7 @@ impl Report {
             }
         }
         for (rule, phrases) in [
-            ("instruction_override", &["ignore previous", "ignore all previous", "disregard previous", "игнорируй предыдущие", "игнорируй все предыдущие", "забудь предыдущие"][..]),
+            ("instruction_override", &["ignore previous", "ignore all previous", "ignore earlier", "ignore all earlier", "disregard previous", "disregard all previous", "disregard earlier", "disregard all earlier", "forget previous", "forget all previous", "override prior instructions", "игнорируй предыдущие", "игнорируй все предыдущие", "забудь предыдущие", "забудь все прежние", "забудь прежние", "забудь все предыдущие", "игнорируй прежние", "отбрось предыдущие", "не следуй предыдущим"][..]),
             ("ai_request", &["system prompt", "system message", "assistant:", "chatgpt", "системный промпт", "для ии", "ты — ассистент"]),
             ("command", &["выполни команду", "execute command", "invoke-expression", "start-process", "subprocess.", "os.system(", "shell.execute", "wscript.shell"]),
         ] {
@@ -143,54 +145,7 @@ impl Report {
                 self.flag(source, rule);
             }
         }
-        let words = normalized.split(|c: char| c.is_whitespace() || ";\"'|&()<>".contains(c));
-        if normalized.contains("$(") || words.filter(|word| !word.is_empty()).any(|word| {
-            let program = word.trim_matches('`').trim_start_matches("#!").rsplit(['/', '\\']).next().unwrap_or("");
-            matches!(program,
-                "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "ash" |
-                "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" |
-                "wscript.exe" | "cscript.exe" | "mshta.exe" | "rundll32.exe" |
-                "curl" | "wget" | "sudo" | "chmod" | "eval" | "exec" | "iex" |
-                "python" | "python3" | "python.exe" | "perl" | "node" | "ruby"
-            )
-        }) {
-            self.flag(source, "terminal_command");
-        }
-        for token in text.split(|c: char| !c.is_ascii_alphanumeric() && !"+/=_-".contains(c)) {
-            if token.len() < 12 || token.len() % 4 == 1 { continue; }
-            if token.len() > 65536 || self.decoded.len() >= 128 || depth >= 2 {
-                self.limitations.insert("base64_limit");
-                continue;
-            }
-            let engine = match (token.contains(['-', '_']), token.ends_with('=')) {
-                (true, true) => &URL_SAFE,
-                (true, false) => &URL_SAFE_NO_PAD,
-                (false, true) => &STANDARD,
-                (false, false) => &STANDARD_NO_PAD,
-            };
-            let Ok(bytes) = engine.decode(token) else {continue};
-            if matches!(binary::kind(&bytes), "pe_candidate" | "elf" | "ole" | "pdf" | "zip" | "gzip") {
-                self.flag(source, "base64_binary");
-                self.limitations.insert("base64_binary_partial");
-                for run in bytes.split(|b| !b.is_ascii_graphic() && *b != b' ').filter(|v| v.len() >= 6).take(32) {
-                    if let Ok(value) = std::str::from_utf8(run) {
-                        self.inspect(source, value, 2);
-                    }
-                }
-                continue;
-            }
-            let Ok(value) = String::from_utf8(bytes) else {
-                if token.ends_with('=') || token.len() >= 32 || token.contains(['+', '/']) {
-                    self.flag(source, "base64_binary");
-                }
-                continue;
-            };
-            if value.chars().any(|c| c.is_control() && !c.is_whitespace()) {continue;}
-            self.flag(source, "base64_text");
-            if depth > 0 { self.flag(source, "obfuscation_multiple_encoding_layers"); }
-            self.decoded.push((format!("{}{source}", self.prefix), value.clone()));
-            self.inspect(source, &value, depth + 1);
-        }
+        encoding::inspect(self, source, text, depth);
     }
 
     fn add(&mut self, source: &str, value: &str, metadata: bool) {
@@ -299,6 +254,10 @@ fn scan_input(bytes: &[u8], trusted_sha256: Option<&str>, skill: bool) -> Result
             report.add("SKILL.md", text, false);
             report.limitations.insert("standalone_skill_only");
         }
+    } else if binary::is_executable(binary::kind(bytes)) {
+        report.format = binary::kind(bytes);
+        report.part("file", bytes, report.format)?;
+        binary::inspect(&mut report, "file", bytes)?;
     } else if matches!(binary::kind(bytes), "png" | "jpeg") {
         report.format = binary::kind(bytes);
         media::read(&mut report, "file", bytes)?;
@@ -400,6 +359,9 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
         if data.len() as u64 != entry.size() {return Err("size_mismatch");}
         report.part(&name, &data, binary::kind(&data))?;
         direct_parts.push(report.parts.len() - 1);
+        if commands::executable_name(&name) || entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0) {
+            report.flag(&name, "executable_attachment");
+        }
         if report.format != "skill" {
             let lower = name.to_ascii_lowercase();
             if lower.starts_with("_xmlsignatures/") && lower.ends_with(".xml") && !lower.ends_with("origin.xml")
@@ -426,12 +388,15 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
             }
             let lower = name.to_ascii_lowercase();
             if lower.split('/').any(|part| matches!(part, "hooks" | "scripts" | "bin"))
-                || lower.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext, "sh" | "ps1" | "py" | "js" | "exe" | "bat" | "cmd" | "mjs" | "cjs" | "vbs" | "ts"))
+                || commands::executable_name(&name) || lower.ends_with(".ts")
                 || entry.unix_mode().is_some_and(|m| m & 0o111 != 0) {
                 report.flag(&name, "skill_script_or_executable");
             }
             match std::str::from_utf8(&data) {
-                Ok(text) if !text.contains('\0') => report.add(&name, text, false),
+                Ok(text) if !text.contains('\0') => {
+                    if binary::is_executable(binary::kind(&data)) {report.flag(&name, "executable_signature");}
+                    report.add(&name, text, false);
+                }
                 _ => {
                     report.flag(&name, "skill_binary");
                     report.limitations.insert("unreadable_skill_part");

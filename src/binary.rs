@@ -6,12 +6,21 @@ pub(super) fn kind(data: &[u8]) -> &'static str {
     else if data.starts_with(b"PK\x03\x04") { "zip" }
     else if data.starts_with(b"MZ") { "pe_candidate" }
     else if data.starts_with(b"\x7fELF") { "elf" }
+    else if matches!(data.get(..4), Some(b"\xfe\xed\xfa\xce" | b"\xce\xfa\xed\xfe" | b"\xfe\xed\xfa\xcf" | b"\xcf\xfa\xed\xfe")) { "mach_o" }
+    else if data.starts_with(b"\xca\xfe\xba\xbe") { "java_or_universal_binary" }
+    else if data.starts_with(b"\0asm") { "wasm" }
+    else if data.starts_with(b"dex\n") { "dex" }
+    else if data.starts_with(b"\x4c\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46") { "windows_shortcut" }
     else if data.starts_with(b"\x89PNG\r\n\x1a\n") { "png" }
     else if data.starts_with(b"\xff\xd8\xff") { "jpeg" }
     else if data.starts_with(b"\x1f\x8b") { "gzip" }
     else if data.starts_with(b"#!") { "script" }
     else if std::str::from_utf8(data).is_ok() && !data.contains(&0) { "utf8" }
     else { "binary" }
+}
+
+pub(super) fn is_executable(kind: &str) -> bool {
+    matches!(kind, "pe_candidate" | "elf" | "mach_o" | "java_or_universal_binary" | "wasm" | "dex" | "windows_shortcut" | "script")
 }
 
 pub(super) fn inspect(report: &mut Report, source: &str, data: &[u8]) -> Result<(), &'static str> {
@@ -24,7 +33,7 @@ pub(super) fn inspect(report: &mut Report, source: &str, data: &[u8]) -> Result<
         }
         return Ok(());
     }
-    if matches!(kind, "pe_candidate" | "elf" | "script") {
+    if is_executable(kind) {
         report.flag(source, "executable_signature");
     }
     if matches!(kind, "pdf" | "ole" | "zip") {

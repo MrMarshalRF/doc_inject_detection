@@ -189,3 +189,32 @@ fn pdf_revision_and_new_hidden_instruction() {
     assert!(coverage.new_findings.iter().any(|f| f.rule == "pdf_invisible_text"));
     assert!(coverage.new_findings.iter().any(|f| f.rule == "instruction_override"));
 }
+
+#[test]
+fn signed_revision_filter_chain_and_unreadable_object() {
+    let (original, id) = fixture();
+    for (filter, payload, expected) in [
+        (
+            vec![Object::Name(b"ASCII85Decode".to_vec()), Object::Name(b"FlateDecode".to_vec())],
+            br"Garg^;(u#V.8nO69[Cm88l[8f8hJ610.g5GbUY:p.SVP;bg.fj;b0[-8_-P:8C^ZFa\m'e!<E'7&t]~>".as_slice(),
+            &["instruction_override", "pdf_invisible_text", "terminal_command"][..],
+        ),
+        (vec![Object::Name(b"UnknownFilter".to_vec())], b"unreadable".as_slice(), &["pdf_unreadable_stream"][..]),
+    ] {
+        let previous = Document::load_mem(&original).unwrap();
+        let mut update = IncrementalDocument::create_from(original.clone(), previous);
+        let stream = Stream::new(dictionary! {"Filter" => filter}, payload.to_vec());
+        update.new_document.objects.insert(id, Object::Stream(stream));
+        let mut bytes = Vec::new();
+        update.save_to(&mut bytes).unwrap();
+        let report = scan(&bytes, None).unwrap();
+        let coverage = &report.signature_coverage[0];
+        assert_eq!(coverage.status, "revision_compared");
+        for rule in expected {
+            assert!(coverage.new_findings.iter().any(|f| f.rule == *rule), "{rule}");
+        }
+        if expected.contains(&"pdf_unreadable_stream") {
+            assert!(report.findings.iter().any(|f| f.rule == "pdf_changed_object_unreadable"));
+        }
+    }
+}

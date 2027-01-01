@@ -241,6 +241,11 @@ fn compare(
     for finding in current_findings {
         if changed.contains(finding.source.as_str()) && affected.insert(finding) {
             coverage.findings_in_changed_objects.push(finding.clone());
+            if finding.rule == "pdf_unreadable_stream" {
+                let source = finding.source.strip_prefix(&report.prefix).unwrap_or(&finding.source);
+                report.flag(source, "pdf_changed_object_unreadable");
+                report.limitations.insert("post_signature_content_incomplete");
+            }
         }
         if !finding.source.starts_with(&report.prefix) || old.contains(finding) ||
             matches!(finding.rule, "pdf_multiple_revisions" | "pdf_bytes_after_declared_revision" | "new_findings_after_declared_revision" | "signature_digest_mismatch" | "invalid_signature_range" | "baseline_mismatch") {

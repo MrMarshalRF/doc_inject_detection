@@ -1,6 +1,6 @@
 use super::{binary, Report};
 use lopdf::{Document, Object, ObjectId, Stream, content::Content};
-use std::{collections::BTreeSet, io::Read};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn string(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
@@ -29,8 +29,13 @@ fn inspect_object(
         Object::Dictionary(dict) | Object::Stream(Stream {dict, ..}) => {
             for (key, value) in dict.iter() {
                 let key = key.as_slice();
-                if key == b"Contents" && dict.has(b"ByteRange") &&
-                    dict.get(b"Type").and_then(Object::as_name).is_ok_and(|v| matches!(v, b"Sig"|b"DocTimeStamp")) {continue;}
+                if key == b"Contents" && dict.has(b"ByteRange") && value.as_str().is_ok()
+                    && (dict.has_type(b"Sig") || dict.has_type(b"DocTimeStamp") || dict.has(b"SubFilter")) {continue;}
+                if matches!(key, b"JS" | b"Launch" | b"F" | b"URI") {
+                    if let Ok(data) = value.as_str() {
+                        super::indicators::active(report, source, &string(data));
+                    }
+                }
                 if matches!(key, b"JS"|b"JavaScript"|b"OpenAction"|b"Launch"|b"AA"|b"EmbeddedFiles"|b"URI"|b"SubmitForm"|b"GoToR"|b"RichMedia"|b"XFA"|b"EF")
                     || value.as_name().is_ok_and(|v| matches!(v, b"JavaScript"|b"Launch"|b"SubmitForm"|b"GoToR"|b"RichMedia"|b"EmbeddedFile")) {
                     report.flag(source, "pdf_action_or_reference");
@@ -54,25 +59,10 @@ fn inspect_object(
     }
 }
 
-fn stream_bytes(report: &mut Report, stream: &Stream) -> Result<Vec<u8>, &'static str> {
-    let mut data = Vec::new();
-    if !stream.dict.has(b"Filter") {
-        report.charge(stream.content.len())?;
-        return Ok(stream.content.clone());
-    }
-    let filters = stream.filters().map_err(|_| "invalid_pdf_filter")?;
-    if filters.as_slice() != [b"FlateDecode".as_slice()] || stream.dict.has(b"DecodeParms") {
-        return Err("unsupported_pdf_filter");
-    }
-    flate2::read::ZlibDecoder::new(stream.content.as_slice())
-        .take(report.remaining as u64 + 1).read_to_end(&mut data).map_err(|_| "pdf_inflate_error")?;
-    report.charge(data.len())?;
-    Ok(data)
-}
-
 fn inspect_content(report: &mut Report, source: &str, bytes: &[u8]) {
     let Ok(content) = Content::decode(bytes) else {
         report.limitations.insert("unparsed_pdf_stream");
+        report.flag(source, "pdf_unreadable_stream");
         return;
     };
     let mut text = String::new();
@@ -138,8 +128,24 @@ pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document
     let pages = doc.get_pages();
     if pages.len() > 256 {return Err("page_limit");}
     let mut page_streams = BTreeSet::new();
+    let mut page_sources = BTreeMap::new();
+    let mut font_streams = BTreeSet::new();
+    let mut font_maps = BTreeSet::new();
+    for object in doc.objects.values() {
+        let Ok(dict) = object.as_dict() else {continue};
+        if let Ok((Some(id), _)) = dict.get(b"ToUnicode").and_then(|o| doc.dereference(o)) {
+            font_maps.insert(id);
+        }
+        if !dict.has_type(b"FontDescriptor") {continue;}
+        for key in [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"] {
+            if let Ok((Some(id), _)) = dict.get(key).and_then(|o| doc.dereference(o)) {
+                font_streams.insert(id);
+            }
+        }
+    }
     let mut page_count = 0usize;
-    for &id in pages.values() {
+    for (&page, &id) in &pages {
+        let mut sources = Vec::new();
         for stream in doc.get_page_contents(id) {
             page_count += 1;
             if page_count > 4096 {return Err("pdf_stream_limit");}
@@ -147,9 +153,12 @@ pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document
             if !page_streams.insert(resolved) {
                 report.limitations.insert("pdf_repeated_content");
             }
+            sources.push(resolved);
         }
+        page_sources.insert(page, sources);
     }
-    let mut safe_page_decode = !report.limitations.contains("pdf_repeated_content");
+    let mut decoded = BTreeMap::new();
+    let mut unavailable = BTreeSet::new();
     for (id, object) in &doc.objects {
         let Ok(stream) = object.as_stream() else {continue};
         let source = format!("object {}", id.0);
@@ -157,38 +166,74 @@ pub(super) fn inspect_document(report: &mut Report, bytes: &[u8], doc: &Document
         let subtype = stream.dict.get(b"Subtype").and_then(Object::as_name).unwrap_or_default();
         let embedded = attachments.contains(id) || kind == b"EmbeddedFile";
         if embedded {report.flag(&source, "active_or_embedded_content");}
-        let data = match stream_bytes(report, stream) {
+        let data = match super::pdf_filters::decode(report, stream) {
             Ok(data) => data,
             Err("expansion_limit") => return Err("expansion_limit"),
             Err(_) => {
                 report.limitations.insert("unreadable_pdf_stream");
-                safe_page_decode = false;
+                report.flag(&source, "pdf_unreadable_stream");
+                unavailable.insert(*id);
                 report.part(&source, &stream.content, "encoded_pdf_stream")?;
-                binary::strings(report, &source, &stream.content);
                 continue;
             }
         };
-        report.part(&source, &data, binary::kind(&data))?;
+        let font = (font_streams.contains(id) || font_maps.contains(id)) && !embedded && !page_streams.contains(id) && subtype != b"Form";
+        report.part(&source, &data, if font {"pdf_font"} else {binary::kind(&data)})?;
+        if font_maps.contains(id) {
+            decoded.insert(*id, data.clone());
+        }
         if embedded {
             binary::inspect(report, &source, &data)?;
         } else if page_streams.contains(id) || subtype == b"Form" {
             inspect_content(report, &source, &data);
+            if page_streams.contains(id) {decoded.insert(*id, data);}
         } else if kind == b"Metadata" {
             if let Ok(text) = std::str::from_utf8(&data) {
                 report.add(&source, text, true);
             } else {report.limitations.insert("pdf_metadata_encoding");}
-        } else if !matches!(kind, b"XRef"|b"ObjStm") {
+        } else if !font && !matches!(kind, b"XRef"|b"ObjStm") {
             binary::inspect(report, &source, &data)?;
         }
     }
-    if safe_page_decode {
-        for page in pages.keys() {
-            let text = doc.extract_text(&[*page]).map_err(|_| "pdf_text_error")?;
-            if text.trim().is_empty() {report.limitations.insert("empty_pdf_text_layer");}
-            report.add(&format!("page {page}"), &text, false);
+    // Extract only from streams already decoded within budget. Do not let the
+    // library retry an unsupported filter or read a page stream twice from raw data.
+    let mut text_doc = doc.clone();
+    for (id, object) in &mut text_doc.objects {
+        if let Object::Stream(stream) = object {
+            if decoded.contains_key(id) {continue;}
+            stream.set_plain_content(Vec::new());
         }
-    } else {
-        report.limitations.insert("pdf_page_decode_skipped");
+    }
+    for (id, data) in decoded {
+        if let Some(Object::Stream(stream)) = text_doc.objects.get_mut(&id) {
+            stream.set_plain_content(data);
+        }
+    }
+    let mut remaining_page_bytes = super::MAX_EXPANDED;
+    for (page, streams) in page_sources {
+        let source = format!("page {page}");
+        let mut length = 0usize;
+        for id in &streams {
+            if unavailable.contains(id) {continue;}
+            if let Some(Object::Stream(stream)) = text_doc.objects.get(id) {
+                length = length.saturating_add(stream.content.len());
+            }
+        }
+        if length > remaining_page_bytes || streams.iter().any(|id| unavailable.contains(id) || !page_streams.contains(id)
+            || !matches!(text_doc.objects.get(id), Some(Object::Stream(_)))) {
+            report.limitations.insert("pdf_page_decode_skipped");
+            continue;
+        }
+        remaining_page_bytes -= length;
+        let mut text = String::new();
+        for chunk in text_doc.extract_text_chunks(&[page]) {
+            match chunk {
+                Ok(value) if text.len() + value.len() <= super::MAX_TEXT => text.push_str(&value),
+                _ => {report.limitations.insert("pdf_page_decode_partial");}
+            }
+        }
+        if text.trim().is_empty() {report.limitations.insert("empty_pdf_text_layer");}
+        report.add(&source, &text, false);
     }
     if report.compare_revisions {
         super::coverage::pdf(report, bytes, doc, first_finding)?;

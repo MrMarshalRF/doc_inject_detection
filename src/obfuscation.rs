@@ -1,5 +1,31 @@
 use super::Report;
 
+/// Keep ordinary Cyrillic intact. Fold lookalikes only inside mixed tokens
+/// and join adjacent quoted literals without evaluating expressions.
+pub(super) fn normalize(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut token = String::new();
+    let flush = |token: &mut String, output: &mut String| {
+        if token.bytes().any(|b| b.is_ascii_alphabetic()) {
+            for ch in token.chars() {
+                output.push(match ch {
+                    'а' => 'a', 'е' => 'e', 'о' => 'o', 'р' => 'p', 'с' => 'c', 'х' => 'x',
+                    'у' => 'y', 'і' => 'i', 'ј' => 'j', 'ѕ' => 's', other => other,
+                });
+            }
+        } else {output.push_str(token);}
+        token.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_alphabetic() {token.push(ch);} else {flush(&mut token, &mut output); output.push(ch);}
+    }
+    flush(&mut token, &mut output);
+    for delimiter in ["\"+\"", "'+'", "\"&\"", "'&'"] {
+        if output.contains(delimiter) {output = output.replace(delimiter, "");}
+    }
+    output
+}
+
 // Conservative text indicators. No interpreter, macro expansion or execution.
 pub(super) fn inspect(report: &mut Report, source: &str, text: &str, depth: usize) {
     if text.chars().any(|ch| matches!(ch, '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')) {
