@@ -23,6 +23,9 @@ fn run() -> Result<(), &'static str> {
         serde_json::to_writer(&mut output, &report).map_err(|_| "write_error")?;
     }
     output.flush().map_err(|_| "write_error")?;
+    if report.encrypted {
+        eprintln!("encrypted_content_not_inspected");
+    }
     if !report.findings.is_empty() || !report.limitations.is_empty() {
         return Err("review_required");
     }

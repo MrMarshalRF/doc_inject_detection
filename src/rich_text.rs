@@ -42,7 +42,7 @@ pub(super) fn read(report: &mut Report, data: &[u8]) -> Result<(), &'static str>
                     b"tab" | b"cell" => output.push('\t'),
                     b"v" if arg != Some(0) => report.flag("file", "hidden_or_deleted"),
                     b"fs" if arg.is_some_and(|v| v <= 4) => report.flag("file", "tiny_text"),
-                    b"object" | b"objdata" | b"field" | b"fldinst" => report.flag("file", "active_or_embedded_content"),
+                    b"object" | b"objdata" => report.flag("file", "active_or_embedded_content"),
                     b"uc" => fallback = arg.unwrap_or(1).clamp(0, 16) as usize,
                     b"u" => {
                         let unit = arg.ok_or("invalid_rtf")? as u16;
@@ -70,6 +70,7 @@ pub(super) fn read(report: &mut Report, data: &[u8]) -> Result<(), &'static str>
         if output.len() > super::MAX_TEXT {return Err("text_limit");}
     }
     if !groups.is_empty() {return Err("invalid_rtf");}
+    super::indicators::active(report, "rtf#text", &output);
     report.add("rtf#text", &output, false);
     Ok(())
 }

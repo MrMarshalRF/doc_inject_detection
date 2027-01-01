@@ -57,6 +57,7 @@ pub(super) fn inspect(report: &mut Report, source: &str, data: &[u8]) -> Result<
     }
     if matches!(kind, "utf8" | "script") {
         if let Ok(text) = std::str::from_utf8(data) {
+            super::indicators::active(report, source, text);
             report.add(source, text, false);
             return Ok(());
         }
@@ -71,6 +72,7 @@ pub(super) fn strings(report: &mut Report, source: &str, data: &[u8]) {
     for run in data.split(|b| !b.is_ascii_graphic() && *b != b' ') {
         if run.len() >= 6 {
             if let Ok(text) = std::str::from_utf8(run) {
+                super::indicators::active(report, source, text);
                 report.add(source, text, false);
             }
         }
@@ -82,10 +84,16 @@ pub(super) fn strings(report: &mut Report, source: &str, data: &[u8]) {
             if matches!(unit, 0x20..=0x7e | 0x400..=0x4ff) {
                 run.push(char::from_u32(unit.into()).unwrap_or_default());
             } else {
-                if run.len() >= 6 { report.add(source, &run, false); }
+                if run.len() >= 6 {
+                    super::indicators::active(report, source, &run);
+                    report.add(source, &run, false);
+                }
                 run.clear();
             }
         }
-        if run.len() >= 6 { report.add(source, &run, false); }
+        if run.len() >= 6 {
+            super::indicators::active(report, source, &run);
+            report.add(source, &run, false);
+        }
     }
 }

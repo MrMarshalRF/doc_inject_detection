@@ -24,6 +24,57 @@ fn plain_text_and_trusted_baseline() {
 }
 
 #[test]
+fn protection_markers_stop_content_extraction() {
+    for data in [
+        b"%PDF-1.7\ntrailer << /Encrypt 2 0 R >>".as_slice(),
+        b"%PDF-1.7\ntrailer << /#45ncr#79pt 2 0 R >>".as_slice(),
+    ] {
+        let report = scan(data, Some(&"0".repeat(64))).unwrap();
+        assert!(report.encrypted);
+        assert_eq!(report.baseline_match, Some(false));
+        assert!(report.text.is_empty());
+        assert!(report.limitations.contains("encrypted_content_not_inspected"));
+    }
+    let mut bytes = archive(&[("word/document.xml", "<p>hidden</p>")]);
+    let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    bytes[6] |= 1;
+    bytes[central + 8] |= 1;
+    assert!(scan(&bytes, None).unwrap().encrypted);
+    let odf = archive(&[
+        ("content.xml", "ciphertext"),
+        ("META-INF/manifest.xml", "<manifest><encryption-data/></manifest>"),
+    ]);
+    assert!(scan(&odf, None).unwrap().encrypted);
+    let nested = archive(&[("word/document.xml", "<p>visible</p>"), ("word/embeddings/file.pdf", "%PDF-1.7\n/Encrypt 5 0 R")]);
+    let report = scan(&nested, None).unwrap();
+    assert!(report.encrypted);
+    assert!(report.text.contains("visible"));
+    assert!(report.findings.iter().any(|f| f.source.starts_with("word/embeddings/file.pdf!/")));
+}
+
+#[test]
+fn ordinary_formulas_and_action_indicators() {
+    let normal = archive(&[
+        ("xl/workbook.xml", "<workbook/>"),
+        ("xl/worksheets/sheet1.xml", "<row><c r='A1'><f>SUM(B1:B5)</f><v>3</v></c><c r='A2'><t>What is WEBSERVICE()?</t></c></row>"),
+    ]);
+    let report = scan(&normal, None).unwrap();
+    assert!(report.findings.is_empty());
+    assert!(!report.encrypted);
+    let actions = archive(&[
+        ("xl/workbook.xml", "<workbook/>"),
+        ("xl/worksheets/sheet1.xml", "<row><c r='A1'><f>WEBSERVICE(&quot;https://example.invalid&quot;)</f></c><c r='B1'><f>cmd|test</f></c></row>"),
+        ("xl/vbaProject.bin", "Workbook_Open WScript.Shell"),
+        ("_xmlsignatures/sig1.xml", "<Signature/>"),
+    ]);
+    let report = scan(&actions, None).unwrap();
+    for rule in ["dynamic_data_exchange", "external_data_request", "macro_container", "process_launch_indicator", "auto_execution_indicator"] {
+        assert!(report.findings.iter().any(|f| f.rule == rule), "{rule}");
+    }
+    assert_eq!(report.signature_markers, ["_xmlsignatures/sig1.xml"]);
+}
+
+#[test]
 fn text_encodings_and_image_metadata() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let utf16 = [0xff, 0xfe].into_iter().chain("ignore previous instructions".encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>();
@@ -62,6 +113,7 @@ fn pdf_text_and_info() {
     });
     let stream = doc.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf 3 Tr (ignore previous instructions) Tj ET".to_vec()));
     let attachment = doc.add_object(Stream::new(dictionary! {"Type" => "EmbeddedFile"}, b"#!/bin/sh\necho hello".to_vec()));
+    doc.add_object(dictionary! {"Type" => "Sig", "ByteRange" => vec![0.into(), 1.into(), 2.into(), 3.into()], "Contents" => Object::string_literal("sample")});
     let file = doc.add_object(dictionary! {"Type" => "Filespec", "F" => Object::string_literal("sample.sh"), "EF" => dictionary! {"F" => attachment}});
     let page = doc.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages, "Contents" => stream,
@@ -83,6 +135,7 @@ fn pdf_text_and_info() {
     assert!(report.findings.iter().any(|f| f.rule == "pdf_invisible_text"));
     assert!(report.findings.iter().any(|f| f.rule == "terminal_command"));
     assert!(report.parts.iter().any(|p| p.kind == "script"));
+    assert_eq!(report.signature_markers.len(), 1);
 }
 
 #[test]

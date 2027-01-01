@@ -29,6 +29,9 @@ fn inspect_object(
         Object::Dictionary(dict) | Object::Stream(Stream {dict, ..}) => {
             for (key, value) in dict.iter() {
                 let key = key.as_slice();
+                if key == b"ByteRange" && dict.has(b"Contents") {
+                    report.signature(source);
+                }
                 if matches!(key, b"JS"|b"JavaScript"|b"OpenAction"|b"Launch"|b"AA"|b"EmbeddedFiles"|b"URI"|b"SubmitForm"|b"GoToR"|b"RichMedia"|b"XFA"|b"EF")
                     || value.as_name().is_ok_and(|v| matches!(v, b"JavaScript"|b"Launch"|b"SubmitForm"|b"GoToR"|b"RichMedia"|b"EmbeddedFile")) {
                     report.flag(source, "pdf_action_or_reference");
@@ -100,8 +103,17 @@ fn inspect_content(report: &mut Report, source: &str, bytes: &[u8]) {
 
 pub(super) fn read(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
     report.format = "pdf";
+    // lopdf may try an empty password at load time. Stop before loading on
+    // any matching raw or hex-escaped PDF name, even in an ambiguous file.
+    if super::indicators::pdf_encryption_marker(bytes) {
+        report.protected("PDF /Encrypt");
+        return Ok(());
+    }
     let doc = Document::load_mem(bytes).map_err(|_| "invalid_pdf")?;
-    if doc.is_encrypted() {return Err("encrypted_pdf");}
+    if doc.is_encrypted() {
+        report.protected("PDF /Encrypt");
+        return Ok(());
+    }
     if doc.objects.len() > 10000 {return Err("object_limit");}
     report.limitations.insert("pdf_text_layer_only");
     if bytes.windows(5).filter(|w| *w == b"%%EOF").take(2).count() > 1 {

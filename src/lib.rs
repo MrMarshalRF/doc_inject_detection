@@ -11,6 +11,7 @@ mod pdf;
 mod layout;
 mod media;
 mod rich_text;
+mod indicators;
 
 pub const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
@@ -40,6 +41,10 @@ pub struct TextSpan {
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub format: &'static str,
+    /// True if a protection marker was found in the file or a nested part.
+    pub encrypted: bool,
+    /// Structural signature indicators only. No trust or authenticity verdict.
+    pub signature_markers: Vec<String>,
     pub sha256: String,
     pub baseline_match: Option<bool>,
     pub text: String,
@@ -58,6 +63,20 @@ pub struct Report {
 }
 
 impl Report {
+    fn protected(&mut self, source: &str) {
+        self.encrypted = true;
+        self.flag(source, "encrypted_content");
+        self.limitations.insert("encrypted_content_not_inspected");
+    }
+
+    fn signature(&mut self, source: &str) {
+        if self.signature_markers.len() >= 128 {
+            self.limitations.insert("signature_marker_limit");
+            return;
+        }
+        self.signature_markers.push(format!("{}{source}", self.prefix));
+    }
+
     fn flag(&mut self, source: &str, rule: &'static str) {
         if self.findings.len() >= 1024 {
             self.limitations.insert("finding_limit");
@@ -207,7 +226,8 @@ fn scan_input(bytes: &[u8], trusted_sha256: Option<&str>, skill: bool) -> Result
     }
     let sha256 = format!("{:x}", Sha256::digest(bytes));
     let mut report = Report {
-        format: "unknown", baseline_match: trusted_sha256.map(|s| s.eq_ignore_ascii_case(&sha256)),
+        format: "unknown", encrypted: false, signature_markers: vec![],
+        baseline_match: trusted_sha256.map(|s| s.eq_ignore_ascii_case(&sha256)),
         sha256, text: String::new(), metadata: vec![], decoded: vec![], findings: vec![], limitations: BTreeSet::new(),
         parts: vec![], spans: vec![], remaining: MAX_EXPANDED, nesting: 0, prefix: String::new(),
     };
@@ -273,6 +293,34 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "invalid_zip")?;
     if zip.len() != count {return Err("ambiguous_entry");}
     zip.validate_header_consistency().map_err(|_| "ambiguous_entry")?;
+    for index in 0..zip.len() {
+        let raw = zip.by_index_data(index).map_err(|_| "unreadable_entry")?;
+        if raw.encrypted() {
+            if report.format != "skill" {report.format = "zip";}
+            report.protected(&format!("zip entry {index}"));
+            return Ok(());
+        }
+    }
+    if report.format != "skill" {
+        if let Ok(mut manifest) = zip.by_name("META-INF/manifest.xml") {
+            let mut data = Vec::new();
+            manifest.by_ref().take(1024 * 1024 + 1).read_to_end(&mut data).map_err(|_| "invalid_manifest")?;
+            if data.len() > 1024 * 1024 {return Err("manifest_limit");}
+            let mut reader = quick_xml::Reader::from_reader(data.as_slice());
+            loop {
+                match reader.read_event().map_err(|_| "invalid_manifest")? {
+                    quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)
+                        if e.local_name().as_ref() == b"encryption-data" => {
+                            report.format = "odf";
+                            report.protected("META-INF/manifest.xml");
+                            return Ok(());
+                        }
+                    quick_xml::events::Event::Eof => break,
+                    _ => {}
+                }
+            }
+        }
+    }
     let mut names = BTreeSet::new();
     let mut skill_found = false;
     let mut layout = layout::Package::default();
@@ -292,6 +340,20 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
         report.charge(data.len())?;
         if data.len() as u64 != entry.size() {return Err("size_mismatch");}
         report.part(&name, &data, binary::kind(&data))?;
+        if report.format != "skill" {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("_xmlsignatures/") && lower.ends_with(".xml") && !lower.ends_with("origin.xml")
+                || matches!(lower.as_str(), "meta-inf/documentsignatures.xml" | "meta-inf/macrosignatures.xml")
+                || lower.ends_with("vbaprojectsignature.bin") {
+                report.signature(&name);
+            }
+            if lower.ends_with("vbaproject.bin") || lower.contains("/macrosheets/") {
+                report.flag(&name, "macro_container");
+            }
+            if lower == "xl/connections.xml" || lower.contains("/externallinks/") {
+                report.flag(&name, "external_data_connection");
+            }
+        }
         if report.format == "skill" {
             if name.rsplit('/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case("skill.md")) {
                 let text = std::str::from_utf8(&data).map_err(|_| "skill_encoding")?;
@@ -355,18 +417,31 @@ fn xml(report: &mut Report, name: &str, data: &[u8]) -> Result<(), &'static str>
     use quick_xml::{Reader, events::Event};
     let input = std::str::from_utf8(data).map_err(|_| "xml_encoding")?;
     let mut reader = Reader::from_str(input);
+    reader.config_mut().expand_empty_elements = true;
     let mut content = String::new();
+    let mut field = String::new();
+    let mut in_field = false;
     let metadata = name.starts_with("docProps/") || name == "meta.xml";
     loop {
         match reader.read_event().map_err(|_| "invalid_xml")? {
             Event::Eof => break,
             Event::DocType(_) => return Err("xml_doctype"),
-            Event::Text(t) => content.push_str(&t.decode().map_err(|_| "xml_encoding")?),
-            Event::CData(t) => content.push_str(&t.decode().map_err(|_| "xml_encoding")?),
+            Event::Text(t) => {
+                let text = t.decode().map_err(|_| "xml_encoding")?;
+                if in_field { field.push_str(&text); }
+                content.push_str(&text);
+            }
+            Event::CData(t) => {
+                let text = t.decode().map_err(|_| "xml_encoding")?;
+                if in_field { field.push_str(&text); }
+                content.push_str(&text);
+            }
             Event::GeneralRef(r) => {
                 let reference = r.decode().map_err(|_| "invalid_reference")?;
                 let entity = format!("&{reference};");
-                content.push_str(&quick_xml::escape::unescape(&entity).map_err(|_| "invalid_reference")?);
+                let text = quick_xml::escape::unescape(&entity).map_err(|_| "invalid_reference")?;
+                if in_field { field.push_str(&text); }
+                content.push_str(&text);
             }
             Event::Comment(t) => {
                 report.flag(name, "xml_comment");
@@ -374,16 +449,25 @@ fn xml(report: &mut Report, name: &str, data: &[u8]) -> Result<(), &'static str>
             }
             Event::Start(e) | Event::Empty(e) => {
                 let tag = e.local_name();
+                if matches!(tag.as_ref(), b"f"|b"instrText"|b"definedName"|b"script") {
+                    in_field = true;
+                }
                 if matches!(tag.as_ref(), b"vanish"|b"webHidden"|b"hidden"|b"del"|b"hiddenText") {
                     report.flag(name, "hidden_or_deleted");
                 }
-                if matches!(tag.as_ref(), b"f"|b"instrText"|b"object"|b"script") {
-                    report.flag(name, "formula_or_field");
+                if matches!(tag.as_ref(), b"object"|b"script"|b"oleObject"|b"control") {
+                    report.flag(name, "active_or_embedded_content");
+                }
+                if matches!(tag.as_ref(), b"ddeLink"|b"ddeItem"|b"dde-source") {
+                    report.flag(name, "dynamic_data_exchange");
                 }
                 for attr in e.attributes() {
                     let a = attr.map_err(|_| "invalid_attribute")?;
                     let key = a.key.local_name();
                     let value = a.unescape_value().map_err(|_| "invalid_attribute")?;
+                    if matches!(key.as_ref(), b"formula" | b"instr" | b"action" | b"href" | b"Target") {
+                        indicators::active(report, name, &value);
+                    }
                     match (key.as_ref(),value.as_ref()) {
                         (b"TargetMode","External") => report.flag(name,"external_reference"),
                         (b"hidden","1"|"true") | (b"state","hidden"|"veryHidden") | (b"display","none") => report.flag(name,"hidden_or_deleted"),
@@ -400,10 +484,23 @@ fn xml(report: &mut Report, name: &str, data: &[u8]) -> Result<(), &'static str>
                     }
                 }
             }
-            Event::End(e) if matches!(e.local_name().as_ref(), b"p"|b"row"|b"si"|b"c"|b"v"|b"f"|b"tr"|b"table-cell") => content.push('\n'),
+            Event::End(e) => {
+                let tag = e.local_name();
+                if matches!(tag.as_ref(), b"f"|b"instrText"|b"definedName"|b"script") {
+                    in_field = false;
+                    if tag.as_ref() != b"instrText" {field.push('\n');}
+                }
+                if matches!(tag.as_ref(), b"p"|b"row"|b"si"|b"c"|b"v"|b"f"|b"tr"|b"table-cell") {
+                    content.push('\n');
+                    field.push('\n');
+                }
+            }
             _ => {}
         }
     }
-    if !content.trim().is_empty() {report.add(name,&content,metadata);}
+    if !field.trim().is_empty() {indicators::active(report, name, &field);}
+    if !content.trim().is_empty() {
+        report.add(name,&content,metadata);
+    }
     Ok(())
 }

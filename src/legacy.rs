@@ -35,10 +35,30 @@ pub(super) fn read(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str
             main = Some(format);
         }
     }
-    if ole.is_stream("/EncryptedPackage") || ole.is_stream("/EncryptionInfo") {
-        return Err("encrypted_ole");
-    }
     report.format = main.unwrap_or("ole");
+    if ole.is_stream("/EncryptedPackage") || ole.is_stream("/EncryptionInfo") {
+        report.protected("OLE EncryptedPackage/EncryptionInfo");
+        return Ok(());
+    }
+    // Inspect protection headers before recording any text or metadata.
+    for path in &streams {
+        let name = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if !matches!(name.as_str(), "/worddocument" | "/workbook" | "/book" | "/current user") {continue;}
+        let mut stream = ole.open_stream(path).map_err(|_| "invalid_ole_stream")?;
+        let mut data = Vec::new();
+        let limit = if matches!(name.as_str(), "/book" | "/workbook") {super::MAX_EXPANDED} else {16};
+        stream.by_ref().take(limit as u64 + 1).read_to_end(&mut data).map_err(|_| "invalid_ole_stream")?;
+        if limit > 16 && data.len() > limit {return Err("expansion_limit");}
+        let protected = match name.as_str() {
+            "/worddocument" => u16_at(&data, 10).is_some_and(|flags| flags & 0x8100 != 0),
+            "/current user" => u32_at(&data, 12) == Some(0xf3d1c4df),
+            _ => has_filepass(&data)?,
+        };
+        if protected {
+            report.protected(&name);
+            return Ok(());
+        }
+    }
     report.limitations.insert("legacy_partial_extraction");
     let mut word = None;
     let mut tables = [None, None];
@@ -52,6 +72,9 @@ pub(super) fn read(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str
         report.part(&name, &data, binary::kind(&data))?;
         if lower.contains("/vba/") || lower.contains("macros") || lower.contains("objectpool") || lower.contains("ole10native") {
             report.flag(&name, "active_or_embedded_content");
+        }
+        if lower.contains("/vba/") || lower.contains("/macros/") {
+            report.flag(&name, "macro_container");
         }
         match lower.as_str() {
             "/worddocument" => word = Some(data),
@@ -71,7 +94,6 @@ pub(super) fn read(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str
         }
     }
     if let Some(data) = word {
-        if u16_at(&data, 10).is_some_and(|flags| flags & 0x8100 != 0) {return Err("encrypted_doc");}
         let index = usize::from(u16_at(&data, 10).unwrap_or_default() & 0x0200 != 0);
         if tables[index].as_ref().and_then(|table| word_text(report, &data, table)).is_none() {
             report.limitations.insert("doc_piece_table_unavailable");
@@ -79,6 +101,15 @@ pub(super) fn read(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str
         binary::strings(report, "/WordDocument", &data);
     }
     Ok(())
+}
+
+fn has_filepass(mut data: &[u8]) -> Result<bool, &'static str> {
+    while data.len() >= 4 {
+        if u16_at(data, 0) == Some(0x2f) {return Ok(true);}
+        let len = usize::from(u16_at(data, 2).unwrap_or_default());
+        data = data.get(4 + len..).ok_or("invalid_biff")?;
+    }
+    Ok(false)
 }
 
 fn properties(report: &mut Report, name: &str, data: &[u8]) -> Option<()> {
@@ -181,7 +212,6 @@ fn workbook(report: &mut Report, name: &str, mut data: &[u8]) -> Result<(), &'st
         if len > data.len() - 4 {return Err("invalid_biff");}
         let body = &data[4..4 + len];
         match kind {
-            0x2f => return Err("encrypted_xls"),
             0x85 if body.len() >= 8 => {
                 if body[4] & 3 != 0 {report.flag(name, "hidden_or_deleted");}
                 if body[5] == 1 {report.flag(name, "macro_sheet");}
@@ -189,7 +219,7 @@ fn workbook(report: &mut Report, name: &str, mut data: &[u8]) -> Result<(), &'st
                 report.add(name, &title, true);
             }
             0x06 | 0x221 | 0x4bc => {
-                report.flag(name, "formula_or_field");
+                report.limitations.insert("biff_formula_indicators_only");
                 binary::strings(report, name, body);
             }
             0x17 | 0x1ae | 0x1b8 => report.flag(name, "external_reference"),

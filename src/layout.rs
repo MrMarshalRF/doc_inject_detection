@@ -131,7 +131,10 @@ impl Package {
             for cell in cells {
                 if cell.address.len() > 32 {return Err("cell_address_limit");}
                 let source = format!("{name}#{}", cell.address);
-                if !cell.formula.is_empty() {report.add(&source, &cell.formula, false);}
+                if !cell.formula.is_empty() {
+                    super::indicators::active(report, &source, &cell.formula);
+                    report.add(&source, &cell.formula, false);
+                }
                 if cell.shared {
                     if let Some(value) = cell.value.trim().parse::<usize>().ok().and_then(|i| self.shared.get(i)) {
                         report.add(&source, value, false);
