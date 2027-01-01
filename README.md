@@ -94,6 +94,12 @@ brew install MrMarshalRF/tap/doc-inject
 scoop install https://raw.githubusercontent.com/MrMarshalRF/homebrew-tap/main/bucket/doc-inject.json
 ```
 
+**Cargo · [crates.io](https://crates.io/crates/doc_inject_detection)**
+
+```sh
+cargo install doc_inject_detection --locked --bin doc-inject
+```
+
 **Cargo · from this source checkout**
 
 ```sh
