@@ -272,12 +272,13 @@ fn archive(report: &mut Report, bytes: &[u8]) -> Result<(), &'static str> {
     if count > 1024 {return Err("entry_limit");}
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "invalid_zip")?;
     if zip.len() != count {return Err("ambiguous_entry");}
+    zip.validate_header_consistency().map_err(|_| "ambiguous_entry")?;
     let mut names = BTreeSet::new();
     let mut skill_found = false;
     let mut layout = layout::Package::default();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).map_err(|_| "unreadable_entry")?;
-        let name = entry.name().to_owned();
+        let name = entry.name().map_err(|_| "invalid_entry")?.into_owned();
         if name.len() > 512 || entry.enclosed_name().is_none() || name.contains(['\\', ':'])
             || name.chars().any(char::is_control) || name.trim_end_matches('/').split('/').any(|part| matches!(part, "" | "." | ".."))
             || !names.insert(name.to_lowercase()) {
