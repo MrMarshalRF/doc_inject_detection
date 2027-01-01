@@ -1,128 +1,117 @@
-# doc_inject_detection
+# AMQIC's free guard module for inject detection
 
-Локальный Rust SDK и CLI для проверки документов перед передачей в ИИ. Лицензия MIT. Сканер ищет признаки риска по правилам на русском и английском. Отсутствие совпадений не гарантирует безопасность файла.
+[![GitHub stars](https://img.shields.io/github/stars/MrMarshalRF/doc_inject_detection?style=flat)](https://github.com/MrMarshalRF/doc_inject_detection/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/MrMarshalRF/doc_inject_detection?style=flat)](https://github.com/MrMarshalRF/doc_inject_detection/forks)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![SDK CI](https://github.com/MrMarshalRF/doc_inject_detection/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MrMarshalRF/doc_inject_detection/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/MrMarshalRF/doc_inject_detection)](https://github.com/MrMarshalRF/doc_inject_detection/releases/latest)
 
-Сканер ищет признаки запуска программ, включая оболочки и интерпретаторы, в обычном тексте и Base64. `terminal_command` указывает на вероятную команду, `executable_reference` — на имя исполняемого файла или скрипта, `executable_attachment` — на имя или права вложения, `executable_signature` — на характерные байты. Такие сигналы требуют проверки контекста. Запрет исполнения в контейнере действует независимо от результата поиска.
+[AMQIC](https://amqic.ai) · [ORCID](https://orcid.org/0009-0000-3652-5093) · [X](https://x.com/alexmus_amqic) · [Telegram](https://t.me/amqic) · [VK](https://vk.ru/amqic) · [YouTube](https://www.youtube.com/@amqic) · [Instagram](https://www.instagram.com/alex_mus96/)
 
-## Запуск для недоверенных файлов
+**Inspect documents and AI skills before an agent reads them.** This free, MIT-licensed Rust SDK and command-line scanner look for prompt injection, hidden instructions, executable references and changes made after signing. Scans run offline. The rules cover English and Russian.
 
-Используйте Linux-контейнер Docker, в том числе через Docker Desktop на Windows и macOS. Профиль основан на [AMQIC Base Cybersec](https://github.com/MrMarshalRF/amqic_base_cybersec_for_development/blob/main/infra/container/compose.yaml), MIT, © 2026 amqic.ai.
+A PDF can contain a valid signature over an earlier revision and a hidden instruction added later. The scanner checks the signed ranges, compares revisions and maps findings to PDF objects and pages. It reports the signature result separately from the changes.
+
+[Quick start](#quick-start) · [Rust SDK](#rust-sdk) · [Supported formats](#supported-formats) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Support](SUPPORT.md)
+
+## Quick start
+
+Use the Linux Docker profile for untrusted files, including on Windows and macOS through Docker Desktop. Run these commands from the repository root. The scanner receives bytes on standard input and writes the report to standard output.
 
 ```sh
 docker build -t doc-inject:local .
 export SCAN_IMAGE=doc-inject:local
 docker compose run -T scan --json < sample.docx > report.json
 docker compose run -T scan --txt < sample.docx > extracted.txt
+docker compose run -T scan --skill --json < skill.zip > skill-report.json
 ```
 
-В PowerShell используйте двоичный ввод через cmd, чтобы не повредить документ перекодированием.
+On Windows, use binary redirection through `cmd` from PowerShell to avoid recoding the input.
 
 ```powershell
+docker build -t doc-inject:local .
 $env:SCAN_IMAGE = 'doc-inject:local'
 cmd /c "docker compose run -T scan --json < sample.docx > report.json"
 $LASTEXITCODE
 ```
 
-Передайте доверенный SHA-256 вторым аргументом после режима. Сравниваются все исходные байты. Без эталона поле `baseline_match` равно null. Несовпадение означает изменение байтов, причина неизвестна.
+For one skill file, pass `SKILL.md` with `--skill --json`. For a package, include the instructions, scripts, configuration and supporting files in the ZIP. The scanner records when only a standalone file was supplied.
 
-Коды выхода CLI
+| CLI exit code | Meaning |
+| --- | --- |
+| 0 | No rule matched and no extraction limitation was recorded. |
+| 2 | A report is available for review. Findings or limitations were recorded. This is common for PDF and Office files. |
+| 1 | Invalid input, unsupported format, extraction failure or output error. |
+| 3 | Linux isolation failed before input was read. |
 
-- 0 — правила не сработали и ограничений извлечения не зарегистрировано.
-- 2 — отчёт сформирован, требуется проверка находок или ограничений. Для PDF и офисных документов это штатный результат.
-- 1 — ошибка входных данных, извлечения или вывода.
-- 3 — защита Linux не включилась, ввод не прочитан.
+Use JSON for decisions. TXT contains extracted material, including some metadata, and can repeat text. Treat all output as untrusted, potentially sensitive data. Discard incomplete output if the process aborts. A clean result cannot establish that a document is safe.
 
-При аварийном завершении, превышении лимитов или ошибке Docker отбросьте частичный вывод. Отчёты, текст и декодированные строки могут содержать конфиденциальные сведения, команды и управляющие символы. Открывайте их как данные в безопасном просмотрщике.
+## Rust SDK
 
-## AI-скиллы
-
-```sh
-docker compose run -T scan --skill --json < skill.zip > report.json
-docker compose run -T scan --skill --json < SKILL.md > report.json
-```
-
-Для проверки пакета передайте ZIP с SKILL.md, скриптами, конфигурацией и вложенными инструкциями. Читаются все части в UTF-8, включая файлы без расширений. Отчёт указывает путь и правило для каждого сигнала. Проверяются попытки обойти подтверждение, скрыть действие, прочитать секреты, обратиться к сети, запустить команды или настроить автозапуск. Ссылки и имена инструментов могут встречаться в легитимных инструкциях. Содержимое ссылок не загружается. Бинарные части отмечаются как непроверенные. При анализе одного SKILL.md отчёт указывает отсутствие проверки сопровождающих файлов. Для Rust используйте `scan_skill(&bytes, None)`.
-
-## SDK
+Use the source checkout as a dependency or pin a release tag. The library runs inside the calling process. Keep untrusted input in a separate sandboxed process.
 
 ```toml
 [dependencies]
-doc_inject_detection = { path = "../doc_inject_detection" }
+doc_inject_detection = { git = "https://github.com/MrMarshalRF/doc_inject_detection", tag = "v0.1.0" }
 ```
 
 ```rust
-let report = doc_inject_detection::scan(&bytes, None)?;
-let needs_review = !report.findings.is_empty() || !report.limitations.is_empty();
+fn review(bytes: &[u8]) -> Result<bool, &'static str> {
+    let report = doc_inject_detection::scan(bytes, None)?;
+    Ok(!report.findings.is_empty() || !report.limitations.is_empty())
+}
 ```
 
-Сборка из исходников через `cargo build --release --locked`, тесты через `cargo test --locked`. CI собирает SDK и CLI на Windows, macOS и Linux. Библиотека выполняется в процессе вызывающего приложения. Для недоверенного ввода запускайте отдельный контейнер.
+Use `scan_skill(&bytes, None)` for a skill package. Build with `cargo build --release --locked` and test with `cargo test --locked`. GitHub Actions builds the SDK and CLI on Windows, macOS and Linux. See [releases](https://github.com/MrMarshalRF/doc_inject_detection/releases) for downloadable CLI builds.
 
-## Область покрытия
+## Reading a report
 
-### Карта PDF и пакета скилла
+- `findings` lists the source and rule. `terminal_command` indicates a possible invocation. `executable_reference`, `executable_attachment` and `executable_signature` identify names, attachment properties and binary markers. A reference can occur in legitimate documentation.
+- `text`, `metadata` and `decoded` contain extracted material. `spans` maps sources to half-open UTF-8 byte ranges in `text`. `parts` lists sizes, types and SHA-256 hashes. For PDF streams, the hash covers decoded bytes or raw bytes for cross-reference streams and unsupported filters.
+- `limitations` records partial inspection. `encrypted` indicates a protection marker. The scanner stops reading protected content, records `encrypted_content` and retains the file hash. A protected attachment can be skipped while the rest of the document is inspected. No password is tried. A PDF `/Encrypt` marker in a comment or string can also stop inspection.
+- `skill_maps` lists instructions, scripts, hooks, configurations, declared permissions and file references by line. Links can be resolved, missing, outside the package, dynamic, external URLs or unavailable in a standalone file. Simple file-local variable bindings and JSON command strings or argument arrays are supported. A line number of zero indicates an unknown position. No external path or URL is opened.
 
-`pdf_objects` связывает номер и поколение объекта с его страницами, ролью и смещением из таблицы ссылок. Для сжатого объекта `container` указывает номер контейнера, а смещение относится к контейнеру. `text_spans`, `decoded_entries` и `findings` содержат индексы в одноимённых разделах отчёта `spans`, `decoded` и `findings`. Индексы начинаются с нуля. Текст извлечён из объекта и может отличаться от видимого на странице.
+### Signature coverage and later changes
 
-`pdf_links` показывает связи страниц с потоками содержимого, вызовами Form XObject, аннотациями и отдельными действиями. Для каждой сравнимой подписанной редакции `added_links` и `removed_links` указывают изменения связей. `object_revisions` показывает состояние объекта, смещения и страницы до и после обновления. Состояние `present_in_revision` означает совпадение объекта и смещения, а `rewritten` — новое расположение при том же содержимом. Это сведения об объекте в заявленной редакции, а не подтверждение доверия к документу. Новая ссылка на прежний скрытый объект тоже учитывается при поиске новых находок. Поддерживаются отдельные типы связей, без моделирования выполнения PDF.
+`signature_coverage` separates the signature value, the content digest and the bytes covered. `signers` records the algorithm, subject, issuer and certificate fingerprint. Certificate identity, trust, expiry, revocation and timestamps remain separate decisions. A valid signature does not establish that the content is safe.
 
-Таблицы `/XRef` определяются по цепочке смещений, которую прочитал PDF-парсер. Изменения этих служебных объектов вынесены в `structural_changes`. Неизвестные потоки содержимого по-прежнему отмечаются по объекту. При неполном восстановлении редакции или достижении лимита графа проверяйте `limitations`.
+- **PDF.** The scanner checks declared byte ranges, the excluded signature value and the end of the declared revision. It reports appended bytes and compares readable revisions. `changes` and `structural_changes` separate object changes from cross-reference tables. `added_links` and `removed_links` expose changes in page references, including newly linked existing content. `new_findings` reports new source–rule pairs. `findings_in_changed_objects` also includes repeated findings.
+- **PDF evidence.** `pdf_objects` maps object numbers and generations to pages, offsets, text spans, decoded entries and findings. `pdf_links` covers page content, forms, annotations and selected actions. Compressed object offsets refer to the container. Incomplete revision history and unsupported streams are reported explicitly.
+- **CMS.** Supported checks include RSA PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512, ECDSA P-256/SHA-256 and P-384/SHA-384, and Ed25519 with a SHA-512 content digest. Signed attributes are verified in DER form. Without signed attributes, `direct_signature` indicates verification over the detached bytes. Ed25519 with explicit SHA-512 NULL parameters receives a separate profile warning. [RFC 8419](https://www.rfc-editor.org/rfc/rfc8419.html#section-3.1)
+- **Office and ODF.** XML signatures support a restricted subset of Canonical XML 1.0 and Exclusive C14N without comments. The scanner checks supported part digests, local references to signature objects and manifests, and selected OPC relationships. `authenticated_parts` lists whole parts bound to a verified signature without transforms. `unreferenced_parts` lists parts without a declared reference. A single archive cannot establish when they were added.
 
-`skill_maps` содержит отдельную карту для каждого корня SKILL.md. В ней перечислены инструкции, скрипты, конфигурации, хуки, декларации прав и ссылки с номерами строк. Ссылки классифицируются по статическим признакам. `resolved` означает наличие файла в пакете, `outside_package` — выход за его границу, `missing` — отсутствие файла, `dynamic` — зависимость от переменной, `external_url` — сетевой адрес, `not_supplied` — отдельный SKILL.md без соседних файлов. Динамическое построение пути и фактические права процесса не устанавливаются. Внешние адреса и пути не открываются.
+### Compare with an earlier copy
 
-Для простых присваиваний в одном файле раскрываются ссылки вида `$SCRIPT` и `${SCRIPT}`. Исходная ссылка остаётся в `raw`, результат — в `expanded`. При повторном присваивании, неподдерживаемом выражении или неизвестном значении путь может остаться `dynamic`. Из JSON-конфигураций читаются строки и массивы аргументов `command`, `cmd`, `script`, `executable`. Номер строки 0 означает, что точная позиция команды не определена. Выражения не вычисляются, переменные хоста не читаются.
+Pass a trusted SHA-256 after `--json` or `--txt` to compare the entire file. Without a supplied hash, `baseline_match` is null. To compare two copies, use `compare(&previous, &current)` in Rust. The report includes `baseline_changes` and `baseline_new_findings`.
 
-### Подпись и изменения
-
-`signature_markers` перечисляет структурные признаки, `signature_coverage` описывает заявленное покрытие каждой обнаруженной подписи. В `signers` для каждого подписанта выводятся алгоритм, субъект, издатель и SHA-256 сертификата. Поля сертификата получены из самого документа и могут быть недостоверны. Проверка выполняется локально без запросов в сеть.
-
-`signature_status` показывает результат проверки значения подписи открытым ключом из сертификата. `valid` означает успех этой проверки. `invalid` означает несовпадение. Для отсутствующего или неоднозначного сертификата, неподдерживаемого алгоритма или каноникализации выводится отдельный статус. `digest_status` показывает совпадение дайджеста данных. При проверке документа учитывайте оба результата, границы покрытия и изменения. Срок действия, цепочка доверия, отзыв, метки времени, разрешённость изменений и личность подписанта не проверяются.
-
-Для отсоединённых CMS-подписей PDF поддерживается также Ed25519 (OID `1.3.101.112`) с SHA-512 для дайджеста содержимого. Проверяется подпись DER-кодированных подписанных атрибутов по [RFC 8419](https://www.rfc-editor.org/rfc/rfc8419.html#section-3.1). Параметры алгоритма в подписи и открытом ключе Ed25519 должны отсутствовать. Для совместимости проверяются и документы с явным `NULL` в параметрах SHA-512. В таком случае `profile_warnings` и `findings` содержат `ed25519_sha512_parameters_present`, поскольку RFC 8419 требует отсутствия поля. Для XML эта поддержка не применяется.
-
-Поддерживаются RSA PKCS#1 v1.5 с SHA-256, SHA-384 и SHA-512 при ключе от 2048 до 8192 бит, ECDSA P-256 с SHA-256 и P-384 с SHA-384. Для CMS проверяются DER-кодированные подписанные атрибуты и выбирается сертификат по издателю и серийному номеру либо идентификатору ключа. Для XML проверяется SignedInfo с одним встроенным сертификатом и поддерживаемым подмножеством Canonical XML 1.0 или Exclusive C14N без комментариев. Изменение префиксов в поддереве, параметры каноникализации, дополнительные пространства имён в атрибутах и нестандартные преобразования могут ограничить проверку. Для прямых ссылок SignedInfo и ссылок Manifest используется поле `origin`. Дайджесты Manifest не подтверждают связь с SignedInfo без проверки самой ссылки на манифест.
-
-- PDF. `ranges` — полуоткрытые диапазоны байтов, `revision_end` — конец заявленной редакции, `appended_bytes` — число последующих байтов. Проверяются границы, отсутствие перекрытия и совпадение исключённой шестнадцатеричной строки с Contents. `covered_sha256` хеширует два диапазона вместе. Для отсоединённого CMS с атрибутом messageDigest сравнивается SHA-256, SHA-384 или SHA-512. `content_digest` может быть `match`, `mismatch`, `unsupported_or_missing` или `not_checked`. Успешная проверка исходной редакции не распространяется на добавленные байты.
-- При доступной предыдущей редакции PDF `changes` перечисляет добавленные, изменённые и удалённые объекты. `new_findings` сравнивает пары источник и правило, `findings_in_changed_objects` включает также повторные срабатывания в изменённых объектах. Проверяются видимые в текущей структуре словари подписей. Если прежняя редакция не читается или подпись отсутствует в ней, выводится `revision_unavailable`. Полная история всех промежуточных редакций не восстанавливается.
-- PDF без подписанных атрибутов CMS. Поддерживаемые подписи проверяются по объединённым диапазонам байтов. `direct_signature` означает отсутствие отдельного атрибута messageDigest. Итог проверки находится в `signature_status`. Цепочка XRef учитывает последнюю таблицу, которую создатель PDF мог не включить в её собственный индекс.
-- Office и ODF. `references` показывает ссылки из SignedInfo и Manifest. Поддерживаются SHA-256 для прямых ссылок, ограниченные профили Canonical XML 1.0 и Exclusive C14N без комментариев, а также выбор отношений OPC по SourceId или SourceType с последующей каноникализацией. Внутренние ссылки на уникальные Object, Manifest и SignatureProperties проверяются по Id в пределах одной подписи. Внешние адреса не открываются. `authenticated` означает совпадение дайджеста при проверенной подписи и проверенной связи манифеста с SignedInfo. `authenticated_parts` перечисляет части, проверенные целиком без преобразований. `unreferenced_parts` показывает части без заявленной ссылки. По одному архиву нельзя датировать их появление. Неизвестные преобразования и неоднозначные ссылки помечаются отдельно.
-- Обфускация. Проверяются невидимые символы, управляющие символы направления, смешение кириллицы и латиницы в одной строке токена, сборка фрагментов строк, конструкции кодирования и последовательности `%XX` и `\xXX`. Декодированный UTF-8 снова проверяется. Это эвристики, возможны ложные срабатывания и пропуски.
-
-### Сравнение с исходной копией
-
-В Rust вызовите `compare(&previous, &current)`. В JSON поля `baseline_changes` и `baseline_new_findings` сравнивают части и пары источник–правило. Для файлов без частей сравнивается весь файл. Выбор исходной версии и подтверждение её происхождения остаются у пользователя.
-
-В CLI `--compare --json` принимает через stdin 8 байт длины исходного файла в little-endian, затем исходный и текущий файлы подряд. Каждая копия ограничена 16 МиБ. Пример для Linux и macOS с Python 3 на хосте, без интерпретатора в контейнере.
+The CLI accepts an eight-byte little-endian length, the earlier file and the current file on stdin. This example uses Python 3 on the host to frame the input.
 
 ```sh
 python3 -c 'import pathlib,sys; a=pathlib.Path(sys.argv[1]).read_bytes(); b=pathlib.Path(sys.argv[2]).read_bytes(); sys.stdout.buffer.write(len(a).to_bytes(8,"little")+a+b)' original.docx current.docx | docker compose run -T scan --compare --json > comparison.json
 ```
 
-### Защита и активное содержимое
+## Supported formats
 
-При обнаружении признака шифрования `encrypted` становится `true`. В `findings` появляется `encrypted_content` с источником, в `limitations` — `encrypted_content_not_inspected`. CLI возвращает код 2. Для защищённого файла сохраняются SHA-256 и результат сравнения с эталоном. При защищённом вложении продолжается проверка остальных частей. Сканер не подбирает пароль и не расшифровывает данные.
+| Input | Inspection scope |
+| --- | --- |
+| PDF | Text layers, invisible or very small text, actions, attachments, signatures and revisions. Bounded ASCII85, ASCIIHex, Flate and RunLength filter chains. |
+| DOCX, XLSX, PPTX, ODT, ODS, ODP | XML text, properties, comments, hidden elements, relationships, fields and formula indicators. Includes shared strings and slide order where available. |
+| DOC, XLS, PPT | Partial OLE stream, Word piece table, BIFF record and PowerPoint text extraction. |
+| TXT, CSV, RTF | UTF-8, UTF-16 with BOM and partial RTF control-word processing. |
+| PNG, JPEG | Selected metadata and comments. OCR and pixel recognition are outside scope. |
+| SKILL.md, skill ZIP | Instructions, scripts, permissions, hooks, file links and possible command execution. |
+| Embedded content | Executable markers, string extraction and nested PDF, OLE and supported office archives. |
 
-Проверяются признаки защиты PDF, ZIP, манифеста ODF, контейнеров Office, заголовков DOC, BIFF FilePass и Current User в PPT. Для PDF поиск имени `/Encrypt` выполняется до загрузки документа, включая шестнадцатеричные экранирования имени. Маркер в строке или комментарии тоже может остановить анализ. Значение `false` означает отсутствие обнаруженного признака. Защита отдельных листов от редактирования сама по себе не считается шифрованием.
+The scanner looks for instruction overrides, obfuscated strings, encoded text, process launches, external references and signs of automatic execution. It does not evaluate formulas or run macros. Base64 decoding is limited to two levels. Nested archives and document extraction are bounded. Unsupported encodings, complex layouts and obfuscation can conceal content.
 
+Each input is limited to 16 MiB. The scanner budgets 32 MiB for expansion and 8 MiB for text output, with at most 1,024 entries per archive. The PDF parser can allocate memory before these checks apply. Use an external timeout and the container limits for untrusted data.
 
-Для формул, полей и строк из макросов ищутся признаки запуска процессов, автостарта, DDE, внешних запросов, записи файлов и переходов по внешним ссылкам. Обычные вычисления вроде `SUM` сами по себе не дают находки. Признак макроконтейнера указывает на наличие активного содержимого, а не на доказанную вредоносность. Сжатый или обфусцированный код может скрывать действия.
+## Security
 
-### Форматы
+The Docker profile uses a non-root user, a read-only filesystem, no network, no host mounts, no capabilities and one process. The Linux CLI disables core dumps and applies a seccomp allowlist before reading stdin. The profile draws on [AMQIC Base Cybersecurity for Development](https://github.com/MrMarshalRF/amqic_base_cybersec_for_development/blob/main/infra/container/compose.yaml). See [SECURITY.md](SECURITY.md) for the security boundary and private reporting channel.
 
-- UTF-8 и UTF-16 с BOM, включая TXT и CSV. Анализ текста без вычисления формул. RTF с частичным разбором управляющих слов, Unicode, экранированных байтов, скрытых фрагментов и бинарных блоков.
-- DOCX, XLSX, PPTX, ODT, ODS, ODP. Чтение XML частей архива, включая комментарии, свойства, скрытые элементы, формулы и отношения. Поиск внешних ссылок, вложений, макросов по именам частей и отдельных аномалий оформления.
-- DOC, XLS, PPT. Проверка потоков OLE, строк свойств, таблицы фрагментов Word 97+, отдельных записей BIFF и текстовых блоков PowerPoint. Не все кодовые страницы, формулы, макросы и составные строки BIFF поддерживаются.
-- PDF. Текстовый слой, операторы невидимого и мелкого текста, строки словарей, действия, вложения и признаки нескольких ревизий. Поддерживаются цепочки до четырёх фильтров ASCII85, ASCIIHex, Flate и RunLength без дополнительных параметров. На каждом этапе действует общий лимит распаковки. Ошибки отмечаются по объекту и не отключают извлечение других страниц. Для непрочитанных изменённых объектов после подписания добавляется `pdf_changed_object_unreadable`. Поддерживаемые подписи проверяются по заявленным диапазонам.
-- PNG и JPEG. Текстовые поля PNG, комментарии JPEG и строки в отдельных блоках метаданных. Нет OCR, распознавания пикселей или полного разбора EXIF.
-- Вложения. Сигнатуры исполняемых файлов и скриптов, ASCII и отдельные диапазоны UTF-16LE, вложенные PDF, OLE и офисные ZIP до двух уровней. Не выполняются макросы и сценарии. Бинарный анализ частичный.
-- Base64. Стандартные и URL-safe токены от 12 символов, с заполнением или без него, до двух уровней. Поддерживаются блоки, разбитые на строки. Текст попадает в `decoded`, для бинарных данных проверяются отдельные сигнатуры и строки. Обычные пути и непрозрачные последовательности без понятного формата или явной метки кодирования не считаются автоматически бинарной нагрузкой.
-- TXT содержит извлечённые строки, свойства, атрибуты и дополнительные проекции. Для DOCX восстанавливаются абзацы, для XLSX — ссылки на общие строки по адресам ячеек, для PPTX — последовательность слайдов по связям презентации. Текст может повторяться. Макет и визуальное расположение элементов не воспроизводятся.
+## Project and support
 
-В JSON `parts` содержит источник, размер, тип и SHA-256 части. Для PDF хешируются извлечённые потоки или исходные байты неподдерживаемых фильтров. `spans` связывает источник с диапазоном байтов UTF-8 в `text`, включая начало и исключая конец. `limitations` перечисляет ограничения. Хеши частей позволяют сравнить два отчёта, если есть доверенный образец.
+Created by **Aleksei Musienko** for [AMQIC](https://amqic.ai). Copyright © 2026 amqic.ai. Distributed under the [MIT license](LICENSE).
 
-Лимиты — 16 МиБ входа, 32 МиБ суммарно для распакованных ZIP, OLE и обрабатываемых потоков, 1024 элемента архива, 8 МиБ текстового вывода. PDF-парсер может выделять память до проверки количества объектов. Контейнер ограничивает память процесса. Зашифрованные документы не расшифровываются.
-
-## Изоляция
-
-Образ без оболочки, запуск от UID 65532, без сети, монтирования файлов, capabilities и повышения привилегий. Файловая система только для чтения. Один процесс, 256 МиБ памяти, половина CPU, без хранения логов Docker. После запуска Linux CLI отключает дампы через RLIMIT_CORE и PR_SET_DUMPABLE и включает seccomp с разрешающим списком системных вызовов. Запрещены запуск программ, создание процессов, открытие файлов и сетевых сокетов. Дополнительно действует стандартный профиль Docker. Сканер не выполняет команды из документов и не обращается к внешним адресам.
-
-Используйте проверенный образ по digest в рабочем окружении. Администратор хоста и Docker остаются доверенными. Профиль не защищает от снимков памяти на уровне хоста. Для длительных проверок задайте внешний таймаут. Контейнеры после запуска без `--rm` сохраняются в остановленном состоянии.
+[Code of Conduct](CODE_OF_CONDUCT.md) · [Report a vulnerability](SECURITY.md#reporting-a-vulnerability) · [Optional support and address verification](SUPPORT.md) · [Issues](https://github.com/MrMarshalRF/doc_inject_detection/issues)
