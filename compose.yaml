@@ -1,0 +1,24 @@
+# Adapted from amqic_base_cybersec_for_development/infra/container/compose.yaml
+services:
+  scan:
+    image: "${SCAN_IMAGE:?Set SCAN_IMAGE to the reviewed image reference}"
+    pull_policy: never
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    privileged: false
+    pids_limit: 1
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.50
+    ulimits:
+      core: {soft: 0, hard: 0}
+      nofile: {soft: 1024, hard: 1024}
+    network_mode: none
+    stdin_open: true
+    tty: false
+    restart: "no"
+    logging:
+      driver: none
