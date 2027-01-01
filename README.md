@@ -80,10 +80,30 @@ The scanner reads the ZIP from standard input. The container has no network or h
 
 ### Native CLI
 
-**Native CLI for trusted samples** — install from this checkout with Rust and Cargo.
+Install the native CLI for trusted samples. The [AMQIC package repository](https://github.com/MrMarshalRF/homebrew-tap) pins the SHA-256 of each binary from the signed v0.2.1 release.
+
+**Homebrew · macOS on Apple Silicon or Linux x86-64**
+
+```sh
+brew install MrMarshalRF/tap/doc-inject
+```
+
+**Scoop · Windows x86-64**
+
+```powershell
+scoop install https://raw.githubusercontent.com/MrMarshalRF/homebrew-tap/main/bucket/doc-inject.json
+```
+
+**Cargo · from this source checkout**
 
 ```sh
 cargo install --path . --locked --bin doc-inject
+```
+
+Check the installed version and scan a file.
+
+```sh
+doc-inject --version
 doc-inject skill ./my-skill.zip
 doc-inject scan ./report.pdf --pretty
 doc-inject scan ./report.pdf --json > report.json
